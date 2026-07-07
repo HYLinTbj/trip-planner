@@ -357,6 +357,11 @@ function render(p) {
   touched.clear();
   updatePending();
   drawPool();
+  // Every plan change flows through here, so this is the one place that keeps the Today
+  // panel honest: a local Re-optimize renders an unsaved plan (no id) and the panel must
+  // HIDE — its done/skip buttons address saved rows by day/seq and would otherwise write
+  // to (and snap the view back to) stale server state.
+  updateTodayMode();
   if (showRoutes && !lastGeometry) ensureGeometry();   // HYL-70: fetch real geometry, then re-render
 }
 
@@ -996,6 +1001,8 @@ async function saveCurrent(forceNew) {
     const t = await res.json();
     currentTrip = { id: t.id, title: t.title, status: t.status, start_date: t.start_date, notes: t.notes };
     renderTripHeader();
+    render(t);            // re-render from the saved payload: the on-screen plan is the
+                          // saved state again, so the Today panel can (re)surface
     await loadTrips();
     setStatus(`Saved “${t.title}”.`);
   } catch (e) { setStatus("Network error while saving.", true); }
@@ -1057,9 +1064,9 @@ window.loadTrip = async (id) => {
   touched.clear();
   currentTrip = { id: t.id, title: t.title, status: t.status, start_date: t.start_date, notes: t.notes };
   renderTripHeader();
-  render(t);            // the GET /trips/{id} payload matches render()'s plan shape
+  render(t);            // the GET /trips/{id} payload matches render()'s plan shape —
+                        // and render() surfaces the Today panel when the trip is underway
   loadTrips();          // refresh the active highlight
-  updateTodayMode();    // HYL-95: surface the Today panel when the trip is underway
 };
 
 window.deleteTrip = async (id) => {
@@ -1182,10 +1189,9 @@ window.setStopStatus = async (di, seq, status) => {
   if (!res.ok) { setStatus(`Couldn't update stop: ${res.status}`, true); return; }
   const t = await res.json();
   const pending = new Set(touched);          // keep staged edits' badge across the re-render
-  render(t);
+  render(t);                                 // render() refreshes the Today panel itself
   pending.forEach((x) => touched.add(x));
   updatePending();
-  updateTodayMode();
 };
 
 let meLayer = null;   // the "you are here" dot
@@ -1239,8 +1245,7 @@ window.replanFromHere = async () => {
     const t = await res.json();
     locks = {}; (t.locks || []).forEach((l) => { locks[l.poi_id] = l; });   // skips became excludes
     touched.clear();
-    render(t);
-    updateTodayMode();
+    render(t);                               // render() refreshes the Today panel itself
     const dropped = (t.dropped || []).length;
     setStatus(`Rest of day ${info.di + 1} replanned` +
       (dropped ? ` — ${dropped} didn't fit (see Dropped)` : "") + ".");

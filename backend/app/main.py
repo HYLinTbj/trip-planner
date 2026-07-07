@@ -776,11 +776,28 @@ def _ics_escape(s: str) -> str:
              .replace(",", "\\,").replace("\n", "\\n"))
 
 
+def _ics_fold(line: str) -> list[str]:
+    """RFC 5545 §3.1 line folding: content lines ≤ 75 OCTETS, continuations indented
+    with one space. Splits on UTF-8 byte length without breaking a multibyte char."""
+    out, cur, budget = [], "", 75
+    for ch in line:
+        if len(cur.encode()) + len(ch.encode()) > budget:
+            out.append(cur)
+            cur, budget = " " + ch, 74      # continuation: the leading space costs one octet
+        else:
+            cur += ch
+    out.append(cur)
+    return out
+
+
 @app.get("/trips/{trip_id}/ics")
 def trip_ics(trip_id: int, db: Session = Depends(get_session)) -> Response:
     """A saved trip as an iCalendar file — one VEVENT per stop (skipped stops omitted).
     Times are written as FLOATING local times (no TZID/UTC), matching the app-wide
-    naive local-time convention: 09:00 means 09:00 wherever the trip happens."""
+    naive local-time convention: 09:00 means 09:00 wherever the trip happens. UIDs are
+    poi_id-based so a re-imported export UPDATES events across replans/reoptimizes
+    (which reshuffle seq) instead of duplicating them; DTSTAMP tracks the trip's
+    updated_at so clients can tell which export is newer."""
     t = store.get_trip(trip_id, db)
     if t is None:
         raise HTTPException(status_code=404, detail=f"No trip {trip_id}")
@@ -788,27 +805,32 @@ def trip_ics(trip_id: int, db: Session = Depends(get_session)) -> Response:
         raise HTTPException(
             status_code=422,
             detail="Trip has no start date — set one (PATCH start_date) to export a calendar.")
-    stamp = f"{t.start_date.strftime('%Y%m%d')}T000000Z"   # deterministic DTSTAMP
+    stamp = (t.updated_at.strftime("%Y%m%dT%H%M%SZ") if t.updated_at
+             else f"{t.start_date.strftime('%Y%m%d')}T000000Z")
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0",
              "PRODID:-//trip-planner//EN", "CALSCALE:GREGORIAN"]
     for s in store.trip_stops(trip_id, db):
         if s.status == "skipped":
             continue
         day = (t.start_date + timedelta(days=s.day_index)).strftime("%Y%m%d")
+        # poi_id is unique within a trip (city-qualified in route mode); the day/seq
+        # form is only the fallback for snapshot-only stops whose library POI is gone.
+        ref = s.poi_id.replace(":", "-") if s.poi_id else f"d{s.day_index}-s{s.seq}"
         lines += [
             "BEGIN:VEVENT",
-            f"UID:trip-{t.id}-d{s.day_index}-s{s.seq}@trip-planner",
+            f"UID:trip-{t.id}-{ref}@trip-planner",
             f"DTSTAMP:{stamp}",
             f"DTSTART:{day}T{s.arrival_min // 60:02d}{s.arrival_min % 60:02d}00",
             f"DTEND:{day}T{s.departure_min // 60:02d}{s.departure_min % 60:02d}00",
             f"SUMMARY:{_ics_escape(s.name)}",
             f"GEO:{s.lat};{s.lon}",
-            f"LOCATION:{s.lat}\\, {s.lon}",
+            f"LOCATION:{_ics_escape(s.name)}",   # the place name; coordinates live in GEO
             "END:VEVENT",
         ]
     lines.append("END:VCALENDAR")
+    folded = [f for line in lines for f in _ics_fold(line)]
     return Response(
-        content="\r\n".join(lines) + "\r\n", media_type="text/calendar",
+        content="\r\n".join(folded) + "\r\n", media_type="text/calendar",
         headers={"Content-Disposition": f'attachment; filename="trip-{t.id}.ics"'})
 
 
@@ -832,7 +854,11 @@ def _tail_locks(trip_locks: list, remaining_ids: set[str], day_index: int,
     still-remaining stops matter: a day lock on this day becomes `include` (day identity
     is implicit in a 1-day solve), a pin keeps its time on day 0 — unless it already
     passed, which is the user's call to resolve (422) — and locks for done/skipped stops
-    or other days are irrelevant. Pure, so it's unit-testable without a solve."""
+    or other days are irrelevant. Pure, so it's unit-testable without a solve.
+
+    Assumes rows and locks agree (the solver keeps them consistent): a pin/day lock
+    naming ANOTHER day whose POI somehow sits among this day's remaining rows — only
+    possible via stale hand-edited locks — is silently dropped rather than enforced."""
     out = []
     for raw in trip_locks or []:
         lk = Lock(**raw) if isinstance(raw, dict) else raw
@@ -881,7 +907,12 @@ def replan_day(trip_id: int, req: ReplanDayRequest,
     and only the remaining stops are re-solved — start anchor = where you are, window =
     now → this day's end. Day-of counterpart to /reoptimize (which is a planning op: a
     later full re-solve rebuilds every day from the stored params and will discard this
-    reflow, though done/skipped statuses survive it). On any 422 the trip is unchanged."""
+    reflow, though done/skipped statuses survive it). On any 422 the trip is unchanged.
+
+    Note the skip asymmetry: before a replan a skipped stop keeps its row (and badge);
+    the replan deletes the row and the skip lives on ONLY as its exclude lock — that's
+    deliberate ("skipped" means "not on this trip anymore"), and the lock is what the
+    UI's Removed panel lists, with restore as the undo."""
     t = store.get_trip(trip_id, db)
     if t is None:
         raise HTTPException(status_code=404, detail=f"No trip {trip_id}")
@@ -940,6 +971,9 @@ def replan_day(trip_id: int, req: ReplanDayRequest,
     pois = _stops_to_pois(remaining, t, db)
     locks = _tail_locks(t.locks or [], {p.id for p in pois}, req.day_index, now_min)
     keys = _day_keys(t.start_date, t.num_days)   # HYL-97: this day's real weekday
+    # Each positional replan writes a fresh (never-reused) entry into the file matrix
+    # cache — harmless at these sizes, but give one-shot GPS solves a no-cache path when
+    # the DB-backed matrix_cache task (CLAUDE.md "known inconsistencies") is picked up.
     result = _solve(pois, [(cur, day_end_anchor)], [(now_min, day_end)], balance=0,
                     time_limit=req.time_limit, profile=t.profile, base_url=url,
                     locks=locks, base=None,

@@ -198,6 +198,24 @@ def test_replan_day_skip_appends_exclude_lock_once(db, monkeypatch):
     assert len([lk for lk in out["locks"] if lk["type"] == "exclude"]) == 1
 
 
+def test_second_replan_preserves_first_replans_done_history(db, monkeypatch):
+    # A stop marked done AFTER a replan must keep the FIRST replan's solved time through a
+    # second replan — exercising old_by_id reconstruction from a previously merged result.
+    tid = _base_trip(db)["id"]
+    monkeypatch.setattr(main, "get_matrix_min", _zero_matrix)
+    out = main.replan_day(tid, main.ReplanDayRequest(day_index=0, now="12:00"), db=db)
+    first = {s["poi_id"]: s["arrival"] for s in out["days"][0]["stops"]}
+    done_id = out["days"][0]["stops"][0]["poi_id"]
+    main.patch_stop(tid, 0, 0, main.StopStatusPatch(status="done"), db=db)
+
+    out2 = main.replan_day(tid, main.ReplanDayRequest(day_index=0, now="14:00"), db=db)
+    day = out2["days"][0]
+    assert day["stops"][0]["poi_id"] == done_id
+    assert day["stops"][0]["status"] == "done"
+    assert day["stops"][0]["arrival"] == first[done_id]   # history kept from replan #1
+    assert all(s["arrival"] >= 840 for s in day["stops"][1:])   # tail re-solved from 14:00
+
+
 def test_replan_day_validation_422s(db):
     tid = _base_trip(db)["id"]
     for req in (main.ReplanDayRequest(day_index=0, now="20:00"),      # day is over
@@ -312,7 +330,23 @@ def test_trip_ics_events_and_skips(db):
     assert "DTSTART:20260707T090000" in body          # alpha arrives 09:00 on day 1
     assert "DTEND:20260707T100000" in body            # + dwell 60
     assert "SUMMARY:ALPHA" in body
+    assert "LOCATION:ALPHA" in body                   # the place name; coordinates in GEO
+    assert f"UID:trip-{tid}-alpha@trip-planner" in body   # poi_id-based: stable across re-solves
     assert "CHARLIE" not in body
+    # RFC 5545 §3.1: every physical line ≤ 75 octets
+    assert all(len(line.encode()) <= 75 for line in body.split("\r\n"))
+
+
+def test_trip_ics_folds_long_lines(db):
+    long_name = "The Extraordinarily Long Museum of Very Specific Things " * 3
+    stops = [_stop("alpha", 540, name=long_name)]
+    tid = _base_trip(db, stops=stops, start_date=date(2026, 7, 7))["id"]
+    body = main.trip_ics(tid, db=db).body.decode()
+    lines = body.split("\r\n")
+    assert all(len(line.encode()) <= 75 for line in lines)
+    # unfolding (strip CRLF + one leading space) reconstructs the full SUMMARY
+    unfolded = body.replace("\r\n ", "")
+    assert f"SUMMARY:{long_name}" in unfolded
 
 
 def test_trip_ics_requires_start_date(db):
