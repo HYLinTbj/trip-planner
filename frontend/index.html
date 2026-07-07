@@ -42,8 +42,15 @@
           <span id="trip-tag" class="muted">Unsaved draft</span>
           <button id="trip-saveas" class="linkbtn" hidden>save as new</button>
           <button id="trip-new" class="linkbtn">new draft</button>
+          <a id="trip-ics" class="linkbtn" hidden download title="Add this trip to your calendar">📅 .ics</a>
         </div>
       </div>
+
+      <!-- HYL-95: day-of companion — shown only when a loaded trip's dates include today -->
+      <details class="sec" id="sec-today" hidden open>
+        <summary>📍 Today</summary>
+        <div id="today"></div>
+      </details>
 
       <div class="search">
         <input id="q" placeholder="🔍 Search a place to add…" autocomplete="off" />
