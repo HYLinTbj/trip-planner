@@ -12,9 +12,10 @@ import os
 import re
 from datetime import date, timedelta
 from pathlib import Path
+from typing import Literal
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -27,7 +28,7 @@ from .engine import (DEFAULT_PROFILE, base_url as engine_base_url,
 from .geocode import reverse as geocode_reverse, search as geocode_search
 from .llm import LLMNotConfigured, propose_candidates
 from .matrix import get_matrix_min, inflate_travel
-from .models import DayAnchor, DayWindow, Lock, POICreate, SuggestRequest
+from .models import POI, DayAnchor, DayWindow, Lock, POICreate, SuggestRequest
 from .solver import hhmm_to_min, min_to_hhmm, plan_trip
 
 app = FastAPI(title="Trip Planner")
@@ -185,8 +186,21 @@ def _day_windows_min(day_windows, start: str, end: str, num_days: int) -> list[t
     return out
 
 
+_WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+def _day_keys(start_date: date | None, num_days: int) -> list[str] | None:
+    """HYL-97: the weekday key for each trip day, so the solver resolves per-weekday
+    opening hours against the actual calendar. None (undated trip) keeps the
+    default-hours behavior."""
+    if start_date is None:
+        return None
+    return [_WEEKDAYS[(start_date + timedelta(days=i)).weekday()] for i in range(num_days)]
+
+
 def _solve(pois, anchors, day_windows, balance, time_limit, profile, base_url, locks, base,
-           travel_buffer_pct=0, travel_buffer_min=0, stop_buffer_min=0) -> dict:
+           travel_buffer_pct=0, travel_buffer_min=0, stop_buffer_min=0,
+           day_hour_keys=None) -> dict:
     """Core solve + map-shaping over per-day (start, end) anchors and per-day time windows.
 
     `anchors`: list of ((start_lat, start_lon, start_name), (end_lat, end_lon, end_name)),
@@ -221,7 +235,8 @@ def _solve(pois, anchors, day_windows, balance, time_limit, profile, base_url, l
     # can split real travel from the reserved buffer (HYL-92).
     inflated = inflate_travel(matrix, travel_buffer_pct, travel_buffer_min)
     res = plan_trip(pois, inflated, day_anchors, day_windows, time_limit, balance=balance,
-                    locks=locks, stop_buffer_min=stop_buffer_min, raw_matrix_min=matrix)
+                    locks=locks, stop_buffer_min=stop_buffer_min, raw_matrix_min=matrix,
+                    day_hour_keys=day_hour_keys)
 
     def stop_out(s: dict) -> dict:
         p = by_id[s["poi_id"]]
@@ -262,21 +277,22 @@ def _solve(pois, anchors, day_windows, balance, time_limit, profile, base_url, l
 
 
 def _run(city, db, days, start, end, base_lat, base_lon, balance, time_limit, profile, locks,
-         day_windows=None, buffers=(0, 0, 0)) -> dict:
+         day_windows=None, buffers=(0, 0, 0), day_hour_keys=None) -> dict:
     """Base-mode solve: one hotel — every day starts and ends at the base. `day_windows`
     (per-day (start_min, end_min)) defaults to the scalar start/end repeated for every day.
-    `buffers` is the HYL-72 (travel_pct, travel_min, stop_min) contingency triple."""
+    `buffers` is the HYL-72 (travel_pct, travel_min, stop_min) contingency triple;
+    `day_hour_keys` the HYL-97 per-day weekday keys (None = undated)."""
     pois = list(store.load_pois(city, db).values())
     anchors = [((base_lat, base_lon, None), (base_lat, base_lon, None)) for _ in range(days)]
     win = day_windows or _day_windows_min([], start, end, days)   # validates scalar start/end
     return _solve(pois, anchors, win, balance, time_limit,
                   profile, _engine_url(city, db), locks, base=(base_lat, base_lon),
                   travel_buffer_pct=buffers[0], travel_buffer_min=buffers[1],
-                  stop_buffer_min=buffers[2])
+                  stop_buffer_min=buffers[2], day_hour_keys=day_hour_keys)
 
 
 def _run_route(pois, anchors, start, end, balance, time_limit, profile, locks,
-               day_windows=None, buffers=(0, 0, 0)) -> dict:
+               day_windows=None, buffers=(0, 0, 0), day_hour_keys=None) -> dict:
     """Route-mode solve (HYL-68): per-day (start, end) anchors over a candidate `pois` pool,
     with per-day time windows (HYL-69; defaults to the scalar start/end for every day) and
     HYL-72 `buffers` = (travel_pct, travel_min, stop_min) contingency padding.
@@ -296,7 +312,7 @@ def _run_route(pois, anchors, start, end, balance, time_limit, profile, locks,
     return _solve(pois, anchors, win, balance, time_limit,
                   profile, engine_base_url(region=region), locks, base=None,
                   travel_buffer_pct=buffers[0], travel_buffer_min=buffers[1],
-                  stop_buffer_min=buffers[2])
+                  stop_buffer_min=buffers[2], day_hour_keys=day_hour_keys)
 
 
 @app.get("/plan")
@@ -554,6 +570,7 @@ def _trip_out(t, stops) -> dict:
                 "arrival": s.arrival_min, "departure": s.departure_min,
                 "arrival_hhmm": min_to_hhmm(s.arrival_min),
                 "departure_hhmm": min_to_hhmm(s.departure_min),
+                "status": s.status,   # HYL-93 day-of progress: planned | done | skipped
             } for s in day_stops],
             "travel_min": rd.get("travel_min"),
             "buffer_min": rd.get("buffer_min"),   # HYL-92: reserved travel padding (from the result snapshot)
@@ -565,6 +582,8 @@ def _trip_out(t, stops) -> dict:
         })
     out = {
         **_trip_summary(t, sum(len(d["stops"]) for d in days)),
+        # HYL-93: day-of progress at a glance (done counts; "stops" above is the total).
+        "stops_done": sum(1 for d in days for s in d["stops"] if s["status"] == "done"),
         "notes": t.notes,
         "balance": t.balance,
         "travel_buffer_pct": t.travel_buffer_pct,   # HYL-72 contingency buffers
@@ -596,7 +615,8 @@ def _route_solve_and_meta(req: "TripCreate", db: Session):
     # trusted as-is — same as base mode — since it came from a prior region-checked solve.
     if result is None:   # the server's plan is the source of truth
         result = _run_route(pois, anchors, req.start, req.end, req.balance, req.time_limit,
-                            req.profile, req.locks, win, buffers)
+                            req.profile, req.locks, win, buffers,
+                            _day_keys(req.start_date, len(req.day_anchors)))
         if not result.get("feasible", True):
             raise HTTPException(status_code=422,
                                 detail=f"Solve infeasible — nothing saved: {result.get('reason')}")
@@ -626,7 +646,8 @@ def create_trip(req: TripCreate, db: Session = Depends(get_session)) -> dict:
     result = req.result
     if result is None:   # solve now — the server's plan is the source of truth
         result = _run(req.city, db, req.days, req.start, req.end, base_lat, base_lon,
-                      req.balance, req.time_limit, req.profile, req.locks, win, buffers)
+                      req.balance, req.time_limit, req.profile, req.locks, win, buffers,
+                      _day_keys(req.start_date, req.days))
         if not result.get("feasible", True):
             raise HTTPException(status_code=422,
                                 detail=f"Solve infeasible — nothing saved: {result.get('reason')}")
@@ -663,6 +684,25 @@ def patch_trip(trip_id: int, req: TripPatch, db: Session = Depends(get_session))
     return _trip_out(t, store.trip_stops(trip_id, db))
 
 
+class StopStatusPatch(BaseModel):
+    """HYL-93: one visit's day-of progress. `planned` un-marks (the default state)."""
+    status: Literal["planned", "done", "skipped"]
+
+
+@app.patch("/trips/{trip_id}/stops/{day_index}/{seq}")
+def patch_stop(trip_id: int, day_index: int, seq: int, req: StopStatusPatch,
+               db: Session = Depends(get_session)) -> dict:
+    """Mark a stop done / skipped (or back to planned) while the trip is underway.
+    Returns the full trip so the client re-renders from one authoritative payload."""
+    t = store.get_trip(trip_id, db)
+    if t is None:
+        raise HTTPException(status_code=404, detail=f"No trip {trip_id}")
+    if store.set_stop_status(trip_id, day_index, seq, req.status, db) is None:
+        raise HTTPException(status_code=404,
+                            detail=f"Trip {trip_id} has no stop day {day_index} seq {seq}")
+    return _trip_out(t, store.trip_stops(trip_id, db))
+
+
 @app.put("/trips/{trip_id}")
 def update_trip(trip_id: int, req: TripCreate, db: Session = Depends(get_session)) -> dict:
     """Replace a saved trip's itinerary from the current session (params + locks +
@@ -682,7 +722,8 @@ def update_trip(trip_id: int, req: TripCreate, db: Session = Depends(get_session
     result = req.result
     if result is None:
         result = _run(t.city_slug, db, req.days, req.start, req.end, base_lat, base_lon,
-                      req.balance, req.time_limit, req.profile, req.locks, win, buffers)
+                      req.balance, req.time_limit, req.profile, req.locks, win, buffers,
+                      _day_keys(req.start_date, req.days))
         if not result.get("feasible", True):
             raise HTTPException(status_code=422,
                                 detail=f"Solve infeasible — trip unchanged: {result.get('reason')}")
@@ -710,20 +751,299 @@ def reoptimize_trip(trip_id: int, time_limit: int = 3,
     s_hhmm = min_to_hhmm(win[0][0]) if win else "09:00"   # fallback start/end (unused when win set)
     e_hhmm = min_to_hhmm(win[0][1]) if win else "19:00"
     buffers = (t.travel_buffer_pct, t.travel_buffer_min, t.stop_buffer_min)   # HYL-72
+    keys = _day_keys(t.start_date, t.num_days)   # HYL-97: honor real weekdays when dated
     if t.mode == "route":
         rows = store.load_day_anchors(t.id, db)
         anchors = [((r.start_lat, r.start_lon, r.start_name), (r.end_lat, r.end_lon, r.end_name))
                    for r in rows]
         result = _run_route(store.load_trip_pool(t.id, db), anchors, s_hhmm, e_hhmm,
-                            t.balance, time_limit, t.profile, locks, win, buffers)
+                            t.balance, time_limit, t.profile, locks, win, buffers, keys)
     else:
         result = _run(t.city_slug, db, t.num_days, s_hhmm, e_hhmm, t.base_lat, t.base_lon,
-                      t.balance, time_limit, t.profile, locks, win, buffers)
+                      t.balance, time_limit, t.profile, locks, win, buffers, keys)
     if not result.get("feasible", True):
         raise HTTPException(status_code=422,
                             detail=f"Re-solve infeasible — trip unchanged: {result.get('reason')}")
     store.replace_trip_result(t, result, db)
     return _trip_out(t, store.trip_stops(trip_id, db))
+
+
+# --- HYL-98: ICS export — the itinerary in the traveler's calendar -----------
+
+def _ics_escape(s: str) -> str:
+    """RFC 5545 TEXT escaping (backslash first, then structure characters)."""
+    return (s.replace("\\", "\\\\").replace(";", "\\;")
+             .replace(",", "\\,").replace("\n", "\\n"))
+
+
+def _ics_fold(line: str) -> list[str]:
+    """RFC 5545 §3.1 line folding: content lines ≤ 75 OCTETS, continuations indented
+    with one space. Splits on UTF-8 byte length without breaking a multibyte char."""
+    out, cur, budget = [], "", 75
+    for ch in line:
+        if len(cur.encode()) + len(ch.encode()) > budget:
+            out.append(cur)
+            cur, budget = " " + ch, 74      # continuation: the leading space costs one octet
+        else:
+            cur += ch
+    out.append(cur)
+    return out
+
+
+@app.get("/trips/{trip_id}/ics")
+def trip_ics(trip_id: int, db: Session = Depends(get_session)) -> Response:
+    """A saved trip as an iCalendar file — one VEVENT per stop (skipped stops omitted).
+    Times are written as FLOATING local times (no TZID/UTC), matching the app-wide
+    naive local-time convention: 09:00 means 09:00 wherever the trip happens. UIDs are
+    poi_id-based so a re-imported export UPDATES events across replans/reoptimizes
+    (which reshuffle seq) instead of duplicating them; DTSTAMP tracks the trip's
+    updated_at so clients can tell which export is newer."""
+    t = store.get_trip(trip_id, db)
+    if t is None:
+        raise HTTPException(status_code=404, detail=f"No trip {trip_id}")
+    if t.start_date is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Trip has no start date — set one (PATCH start_date) to export a calendar.")
+    stamp = (t.updated_at.strftime("%Y%m%dT%H%M%SZ") if t.updated_at
+             else f"{t.start_date.strftime('%Y%m%d')}T000000Z")
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0",
+             "PRODID:-//trip-planner//EN", "CALSCALE:GREGORIAN"]
+    for s in store.trip_stops(trip_id, db):
+        if s.status == "skipped":
+            continue
+        day = (t.start_date + timedelta(days=s.day_index)).strftime("%Y%m%d")
+        # poi_id is unique within a trip (city-qualified in route mode); the day/seq
+        # form is only the fallback for snapshot-only stops whose library POI is gone.
+        ref = s.poi_id.replace(":", "-") if s.poi_id else f"d{s.day_index}-s{s.seq}"
+        lines += [
+            "BEGIN:VEVENT",
+            f"UID:trip-{t.id}-{ref}@trip-planner",
+            f"DTSTAMP:{stamp}",
+            f"DTSTART:{day}T{s.arrival_min // 60:02d}{s.arrival_min % 60:02d}00",
+            f"DTEND:{day}T{s.departure_min // 60:02d}{s.departure_min % 60:02d}00",
+            f"SUMMARY:{_ics_escape(s.name)}",
+            f"GEO:{s.lat};{s.lon}",
+            f"LOCATION:{_ics_escape(s.name)}",   # the place name; coordinates live in GEO
+            "END:VEVENT",
+        ]
+    lines.append("END:VCALENDAR")
+    folded = [f for line in lines for f in _ics_fold(line)]
+    return Response(
+        content="\r\n".join(folded) + "\r\n", media_type="text/calendar",
+        headers={"Content-Disposition": f'attachment; filename="trip-{t.id}.ics"'})
+
+
+# --- HYL-94: mid-day replan — the "running late" button ----------------------
+
+class ReplanDayRequest(BaseModel):
+    """Replan the REST of one day from the traveler's current time (+ position).
+    `now` is "HH:MM" in the traveler's device-local clock (the same naive local-time
+    convention every stored minute uses); `lat`/`lon` are optional — omit both to fall
+    back to the last done stop, then the day's start anchor."""
+    day_index: int
+    now: str
+    lat: float | None = None
+    lon: float | None = None
+    time_limit: int = 3
+
+
+def _tail_locks(trip_locks: list, remaining_ids: set[str], day_index: int,
+                now_min: int) -> list[Lock]:
+    """Project a trip's stored locks onto a 1-day tail solve (HYL-94). Only locks for
+    still-remaining stops matter: a day lock on this day becomes `include` (day identity
+    is implicit in a 1-day solve), a pin keeps its time on day 0 — unless it already
+    passed, which is the user's call to resolve (422) — and locks for done/skipped stops
+    or other days are irrelevant. Pure, so it's unit-testable without a solve.
+
+    Assumes rows and locks agree (the solver keeps them consistent): a pin/day lock
+    naming ANOTHER day whose POI somehow sits among this day's remaining rows — only
+    possible via stale hand-edited locks — is silently dropped rather than enforced."""
+    out = []
+    for raw in trip_locks or []:
+        lk = Lock(**raw) if isinstance(raw, dict) else raw
+        if lk.poi_id not in remaining_ids:
+            continue
+        if lk.type == "pin" and lk.time and (lk.day is None or lk.day == day_index):
+            if _parse_hhmm(lk.time, "Pinned arrival time") < now_min:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(f"Pinned stop {lk.poi_id!r} at {lk.time} has already passed — "
+                            "unpin it, or mark it done/skipped and replan again."))
+            out.append(Lock(poi_id=lk.poi_id, type="pin", day=0, time=lk.time))
+        elif lk.type == "day" and lk.day == day_index:
+            out.append(Lock(poi_id=lk.poi_id, type="include"))
+        elif lk.type == "include":
+            out.append(Lock(poi_id=lk.poi_id, type="include"))
+    return out
+
+
+def _stops_to_pois(rows, t, db) -> list[POI]:
+    """Rebuild solver candidates for a day's remaining stops. Library POIs are re-read
+    so real hours/importance keep governing the tail solve (route mode resolves the
+    city-qualified "city:id" refs); a stop whose library POI was deleted falls back to
+    its snapshot — open all day, default importance — rather than vanishing. Hours are
+    never invented: they come from the library or stay None."""
+    if t.mode == "route":
+        refs = [tuple(s.poi_id.split(":", 1)) for s in rows if s.poi_id and ":" in s.poi_id]
+        lib = {p.id: p for p in store.load_pois_by_refs(refs, db)}
+    else:
+        lib = store.load_pois(t.city_slug, db)
+    out = []
+    for s in rows:
+        p = lib.get(s.poi_id) if s.poi_id else None
+        if p is None:
+            p = POI(id=s.poi_id or f"stop-{s.day_index}-{s.seq}", name=s.name,
+                    lat=s.lat, lon=s.lon, dwell_min=s.dwell_min)
+        out.append(p)
+    return out
+
+
+@app.post("/trips/{trip_id}/replan-day")
+def replan_day(trip_id: int, req: ReplanDayRequest,
+               db: Session = Depends(get_session)) -> dict:
+    """Replan the rest of ONE day from the traveler's current time and position: done
+    stops stay as fixed history, skipped stops are excluded (persisted as exclude locks),
+    and only the remaining stops are re-solved — start anchor = where you are, window =
+    now → this day's end. Day-of counterpart to /reoptimize (which is a planning op: a
+    later full re-solve rebuilds every day from the stored params and will discard this
+    reflow, though done/skipped statuses survive it). On any 422 the trip is unchanged.
+
+    Note the skip asymmetry: before a replan a skipped stop keeps its row (and badge);
+    the replan deletes the row and the skip lives on ONLY as its exclude lock — that's
+    deliberate ("skipped" means "not on this trip anymore"), and the lock is what the
+    UI's Removed panel lists, with restore as the undo."""
+    t = store.get_trip(trip_id, db)
+    if t is None:
+        raise HTTPException(status_code=404, detail=f"No trip {trip_id}")
+    if not 0 <= req.day_index < t.num_days:
+        raise HTTPException(status_code=422,
+                            detail=f"day_index must be 0..{t.num_days - 1}")
+    if (req.lat is None) != (req.lon is None):
+        raise HTTPException(status_code=422, detail="Pass both lat and lon, or neither.")
+    now_min = _parse_hhmm(req.now, "now")
+    windows = t.day_windows or []
+    if req.day_index >= len(windows):
+        raise HTTPException(status_code=422, detail="Trip has no stored day windows.")
+    day_end = windows[req.day_index][1]
+    if now_min >= day_end:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Day {req.day_index + 1} is over ({min_to_hhmm(day_end)}) — nothing to replan.")
+
+    rows = [s for s in store.trip_stops(trip_id, db) if s.day_index == req.day_index]
+    done = [s for s in rows if s.status == "done"]
+    skipped_ids = [s.poi_id for s in rows if s.status == "skipped" and s.poi_id]
+    remaining = [s for s in rows if s.status == "planned"]
+
+    # Where the tail starts (client position → last done stop → the day's start anchor)
+    # and where the day must still end (the base, or the route day's own end anchor).
+    if t.mode == "route":
+        anchor_rows = store.load_day_anchors(t.id, db)
+        if req.day_index >= len(anchor_rows):
+            raise HTTPException(status_code=422, detail="Route trip is missing day anchors.")
+        a = anchor_rows[req.day_index]
+        day_start = (a.start_lat, a.start_lon, a.start_name)
+        day_end_anchor = (a.end_lat, a.end_lon, a.end_name)
+    else:
+        day_start = (t.base_lat, t.base_lon, None)
+        day_end_anchor = (t.base_lat, t.base_lon, None)
+    if req.lat is not None:
+        cur, source = (req.lat, req.lon, "You are here"), "client"
+    elif done:
+        last = done[-1]
+        cur, source = (last.lat, last.lon, last.name), "last_done"
+    else:
+        cur, source = day_start, "day_start"
+
+    if t.mode == "route":
+        region = places.region_for_points(
+            [(cur[0], cur[1]), (day_end_anchor[0], day_end_anchor[1])])
+        if region is None:
+            raise HTTPException(
+                status_code=422,
+                detail="Current position and the day's end anchor span regions or fall "
+                       "outside coverage — can't route the tail.")
+        url = engine_base_url(region=region)
+    else:
+        url = _engine_url(t.city_slug, db)
+
+    pois = _stops_to_pois(remaining, t, db)
+    locks = _tail_locks(t.locks or [], {p.id for p in pois}, req.day_index, now_min)
+    keys = _day_keys(t.start_date, t.num_days)   # HYL-97: this day's real weekday
+    # Each positional replan writes a fresh (never-reused) entry into the file matrix
+    # cache — harmless at these sizes, but give one-shot GPS solves a no-cache path when
+    # the DB-backed matrix_cache task (CLAUDE.md "known inconsistencies") is picked up.
+    result = _solve(pois, [(cur, day_end_anchor)], [(now_min, day_end)], balance=0,
+                    time_limit=req.time_limit, profile=t.profile, base_url=url,
+                    locks=locks, base=None,
+                    travel_buffer_pct=t.travel_buffer_pct,
+                    travel_buffer_min=t.travel_buffer_min,
+                    stop_buffer_min=t.stop_buffer_min,
+                    day_hour_keys=[keys[req.day_index]] if keys else None)
+    if not result.get("feasible", True):
+        raise HTTPException(status_code=422,
+                            detail=f"Replan infeasible — trip unchanged: {result.get('reason')}")
+    solved_day = result["days"][0]
+
+    # Merge: this day = done history (original planned times kept) + the fresh tail.
+    old_result = dict(t.result or {})
+    old_days = [dict(d) for d in old_result.get("days", [])]
+    while len(old_days) <= req.day_index:
+        old_days.append({})
+    old_day = old_days[req.day_index]
+    old_by_id = {s.get("poi_id"): s for s in old_day.get("stops", [])}
+    done_dicts = []
+    for s in done:
+        d = old_by_id.get(s.poi_id) or {
+            "poi_id": s.poi_id, "name": s.name, "lat": s.lat, "lon": s.lon,
+            "arrival": s.arrival_min, "departure": s.departure_min, "dwell": s.dwell_min,
+            "travel_in": s.travel_in_min, "buffer_in": 0,
+            "arrival_hhmm": min_to_hhmm(s.arrival_min),
+            "departure_hhmm": min_to_hhmm(s.departure_min),
+        }
+        done_dicts.append(dict(d))
+    merged_day = {
+        **old_day,
+        "stops": done_dicts + solved_day["stops"],
+        "travel_min": (sum(d.get("travel_in", 0) for d in done_dicts)
+                       + solved_day["travel_min"]),
+        "buffer_min": (sum(d.get("buffer_in", 0) for d in done_dicts)
+                       + solved_day["buffer_min"]),
+        "return_hhmm": solved_day["return_hhmm"],
+    }
+    old_days[req.day_index] = merged_day
+    dropped = [d for d in old_result.get("dropped", [])
+               if d.get("poi_id") not in {x["poi_id"] for x in result["dropped"]}]
+    new_result = {
+        **old_result,
+        "days": old_days,
+        "dropped": dropped + result["dropped"],
+        "total_travel_min": sum(d.get("travel_min") or 0 for d in old_days),
+        "total_buffer_min": sum(d.get("buffer_min") or 0 for d in old_days),
+    }
+    # Skips become exclude locks so a later full reoptimize doesn't resurrect them
+    # (new list, not in-place — JSON columns don't detect mutation).
+    already = {(lk.get("poi_id"), lk.get("type")) for lk in (t.locks or [])}
+    new_locks = list(t.locks or []) + [
+        {"poi_id": pid, "type": "exclude", "day": None, "time": None}
+        for pid in skipped_ids if (pid, "exclude") not in already]
+
+    def row(s: dict, status: str) -> dict:
+        return {"poi_id": s.get("poi_id"), "name": s.get("name", ""),
+                "lat": s.get("lat", 0.0), "lon": s.get("lon", 0.0),
+                "dwell_min": int(s.get("dwell", 0)),
+                "arrival_min": int(s.get("arrival", 0)),
+                "departure_min": int(s.get("departure", 0)),
+                "travel_in_min": int(s.get("travel_in", 0)), "status": status}
+
+    day_rows = ([row(d, "done") for d in done_dicts]
+                + [row(s, "planned") for s in solved_day["stops"]])
+    store.apply_day_replan(t, req.day_index, new_result, new_locks, day_rows, db)
+    out = _trip_out(t, store.trip_stops(trip_id, db))
+    out["replanned"] = {"day_index": req.day_index, "now": req.now,
+                        "from": {"lat": cur[0], "lon": cur[1], "source": source}}
+    return out
 
 
 @app.delete("/trips/{trip_id}")
