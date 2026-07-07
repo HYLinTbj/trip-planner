@@ -274,6 +274,38 @@ def save_trip(title: str, days: int = 2, start: str = "09:00", end: str = "19:00
 
 
 @mcp.tool()
+def mark_stop(trip_id: int, day_index: int, seq: int, status: str = "done") -> dict:
+    """Mark one stop's day-of progress on a saved trip (HYL-93): status is "done",
+    "skipped", or "planned" (to un-mark). Find day_index/seq with get_trip. Use this
+    while the user is ON the trip — done stops become fixed history and skipped stops
+    are dropped when you later call replan_day. Returns the updated trip."""
+    try:
+        with SessionLocal() as db:
+            return main.patch_stop(trip_id, day_index, seq,
+                                   main.StopStatusPatch(status=status), db=db)
+    except Exception as exc:   # bad status (422), missing stop (404), …
+        return {"error": str(exc)}
+
+
+@mcp.tool()
+def replan_day(trip_id: int, day_index: int, now: str,
+               lat: float | None = None, lon: float | None = None) -> dict:
+    """Replan the REST of one day of a saved trip from the traveler's current time and
+    position (HYL-94) — the "we're running late" move. Mark progress first (mark_stop):
+    done stops stay as fixed history, skipped ones are excluded, and only the remaining
+    stops are re-solved from where the user is to the day's end anchor. `now` is "HH:MM"
+    in the traveler's local time. Pass `lat`/`lon` only from the user's report or
+    search_places — never invent coordinates; omit both to fall back to the last done
+    stop (or the day's start). Other days are untouched. Returns the updated trip."""
+    try:
+        with SessionLocal() as db:
+            return main.replan_day(trip_id, main.ReplanDayRequest(
+                day_index=day_index, now=now, lat=lat, lon=lon), db=db)
+    except Exception as exc:   # passed pin / day over (422), engine down, …
+        return {"error": str(exc)}
+
+
+@mcp.tool()
 def list_trips(city: str = CITY) -> list[dict]:
     """List `city`'s saved trips (id, title, status, start_date, days, stop count)."""
     with SessionLocal() as db:
