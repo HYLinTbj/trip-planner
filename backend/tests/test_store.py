@@ -245,7 +245,7 @@ def test_reoptimize_base_passes_stored_day_windows(db, monkeypatch):
     captured = {}
 
     def fake_run(city, db, days, start, end, blat, blon, balance, tl, profile, locks,
-                 day_windows=None, buffers=(0, 0, 0)):
+                 day_windows=None, buffers=(0, 0, 0), day_hour_keys=None):
         captured["win"] = day_windows
         return _TWO_DAY_CANNED
 
@@ -288,7 +288,7 @@ def test_reoptimize_base_passes_stored_buffers(db, monkeypatch):
     captured = {}
 
     def fake_run(city, db, days, start, end, blat, blon, balance, tl, profile, locks,
-                 day_windows=None, buffers=(0, 0, 0)):
+                 day_windows=None, buffers=(0, 0, 0), day_hour_keys=None):
         captured["buffers"] = buffers
         return _BUF_CANNED
 
