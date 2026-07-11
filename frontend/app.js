@@ -335,7 +335,12 @@ function render(p) {
     });
     pts.push(end);
     const geo = showRoutes && lastGeometry && lastGeometry[di];
-    if (geo && geo.length)
+    if (geo && geo.segments)                     // HYL-74 mixed: one polyline per leg, styled by mode
+      geo.segments.forEach((seg) => L.polyline(seg.path, {
+        color, weight: 4, opacity: 0.85,
+        ...(seg.mode === "foot" ? { dashArray: "4,6" } : {}),   // dashed walk, solid transit
+      }).addTo(layer));
+    else if (geo && geo.length)
       L.polyline(geo, { color, weight: 4, opacity: 0.85 }).addTo(layer);                 // actual road route
     else
       L.polyline(pts, { color, weight: 3, opacity: 0.7, dashArray: "6,6" }).addTo(layer); // straight connector
@@ -353,7 +358,9 @@ function render(p) {
   renderTimeline(p);
   const stops = p.days.reduce((a, d) => a + d.stops.length, 0);
   const buf = p.total_buffer_min > 0 ? ` (+${p.total_buffer_min}m buffer)` : "";   // HYL-92: cushion kept distinct
-  setStatus(`${stops} stops · ${p.total_travel_min}m ${modeWords(p.profile).gerund}${buf} · ${p.dropped.length} dropped`);
+  const risk = p.retiming && p.retiming.violations > 0
+    ? ` · ⚠ ${p.retiming.violations} transit timing risk${p.retiming.violations > 1 ? "s" : ""}` : "";
+  setStatus(`${stops} stops · ${p.total_travel_min}m ${modeWords(p.profile).gerund}${buf}${risk} · ${p.dropped.length} dropped`);
   touched.clear();
   updatePending();
   drawPool();
@@ -372,6 +379,13 @@ async function ensureGeometry() {
     const end = plan.base ? [plan.base.lat, plan.base.lon] : [day.end.lat, day.end.lon];
     return [start, ...day.stops.map((s) => [s.lat, s.lon]), end];
   });
+  // HYL-74 mixed: ask for per-leg segments, each routed with its leg's real mode. Only
+  // when every leg's mode is known (stops carry mode_in, days carry return_mode) — a
+  // plan from an older snapshot without them just keeps the single-path shape.
+  let legModes;
+  if (plan.profile === "mixed" &&
+      plan.days.every((d) => d.return_mode && d.stops.every((s) => s.mode_in)))
+    legModes = plan.days.map((d) => [...d.stops.map((s) => s.mode_in), d.return_mode]);
   geometryPending = true;
   try {
     const res = await fetch("/route-geometry", {
@@ -379,6 +393,7 @@ async function ensureGeometry() {
       body: JSON.stringify({
         city: currentCity, profile,
         mode: plan.base ? "base" : "route", days,
+        ...(legModes ? { leg_modes: legModes } : {}),
       }),
     });
     if (res.ok && lastPlan === plan) {           // still the current plan: apply + draw
@@ -413,8 +428,18 @@ const MODE_WORDS = {
   car: { verb: "drive", gerund: "driving" },
   bicycle: { verb: "cycle", gerund: "cycling" },
   transit: { verb: "transit", gerund: "transit" },
+  mixed: { verb: "go", gerund: "walk+transit" },   // HYL-74: per-leg labels carry the real mode
 };
 const modeWords = (profile) => MODE_WORDS[profile] || { verb: "travel", gerund: "travel" };
+
+// HYL-73: the re-timed arrival chip — shown only when the honest transit time drifts
+// from the planned one, with a warning when the drift breaks a window/pin/day end.
+function retimeTag(rs) {
+  if (!rs) return "";
+  const warn = rs.violation ? ` <span class="warn" title="${rs.violation === "pin" ? "misses the pinned time" : "arrives after closing"}">⚠</span>` : "";
+  if (rs.delta_min >= 1) return ` <span class="retime" title="with real transit times">→ ${rs.arrival_retimed_hhmm}</span>${warn}`;
+  return warn;
+}
 
 function renderTimeline(p) {
   const days = p.days.length;
@@ -425,6 +450,7 @@ function renderTimeline(p) {
 
   p.days.forEach((day, di) => {
     const color = COLORS[di % COLORS.length];
+    const rt = p.retiming && p.retiming.days && p.retiming.days[di];   // HYL-73: live solves only
     const from = routed ? esc(day.start.name || "start") : "base";
     const to = routed ? esc(day.end.name || "end") : "base";
     const head = routed ? `Day ${di + 1} <span class="muted">· ${from} → ${to}</span>` : `Day ${di + 1}`;
@@ -448,17 +474,23 @@ function renderTimeline(p) {
       else if (pinned) badge = `<span class="badge lock">📌 ${lk.time}</span>`;
       else if (movePending) badge = `<span class="badge move">→ Day ${lk.day + 1}</span>`;
       else if (lockedHere) badge = `<span class="badge lock">🔒 locked</span>`;
+      const legMode = s.mode_in ? ` ${modeWords(s.mode_in).verb}` : "";   // HYL-74: this leg's real mode
       h += `<div class="stop ${lockedHere || pinned ? "locked" : ""} ${movePending || removePending ? "pending" : ""}">` +
-        `<span class="t">${s.arrival_hhmm}</span><b>${si + 1}. ${esc(s.name)}</b>${badge}` +
+        `<span class="t">${s.arrival_hhmm}</span>${retimeTag(rt && rt.stops && rt.stops[si])}<b>${si + 1}. ${esc(s.name)}</b>${badge}` +
         `<div class="row">` +
         `<select onchange="moveStop('${s.poi_id}', +this.value)">${dayOptions(days, sel)}</select>` +
         `<button title="lock to this day" onclick="toggleLock('${s.poi_id}', ${di})">${lockedHere ? "🔒" : "🔓"}</button>` +
         `<button title="pin arrival time" onclick="pinStop('${s.poi_id}', ${di})">${pinned ? "📌" : "⏰"}</button>` +
         `<button title="remove from trip" onclick="excludeStop('${s.poi_id}')">${removePending ? "↺ keep" : "✕"}</button>` +
-        `<span class="muted">${s.dwell}m · +${s.travel_in}m${s.buffer_in > 0 ? ` +${s.buffer_in}m buf` : ""}</span>` +
+        `<span class="muted">${s.dwell}m · +${s.travel_in}m${legMode}${s.buffer_in > 0 ? ` +${s.buffer_in}m buf` : ""}</span>` +
         `</div></div>`;
     });
-    h += `<div class="leg muted">${day.return_hhmm} · ${routed ? "arrive " + to : "back at base"} — ${day.stops.length} stops, ${day.travel_min}m ${mw.gerund}${bufTag(day.buffer_min)}</div></div>`;
+    // HYL-73: the honest return time (real transit at the planned hours), when it drifts.
+    const retChip = rt && rt.return_delta_min >= 1
+      ? ` <span class="retime" title="with real transit times">→ ${rt.return_retimed_hhmm}</span>` : "";
+    const retWarn = rt && rt.violation && !(rt.stops || []).some((r) => r.violation)
+      ? ` <span class="warn" title="returns after the day ends">⚠</span>` : "";
+    h += `<div class="leg muted">${day.return_hhmm}${retChip}${retWarn} · ${routed ? "arrive " + to : "back at base"} — ${day.stops.length} stops, ${day.travel_min}m ${mw.gerund}${bufTag(day.buffer_min)}</div></div>`;
   });
 
   if (p.dropped.length) {
@@ -730,12 +762,16 @@ function applyCity(slug) {
     map.setView([c.base.lat, c.base.lon], 12);
   }
   document.title = `Trip Planner — ${c.label || slug}`;
-  const opt = $("profile").querySelector('option[value="transit"]');
-  if (opt) {
+  // Transit-backed modes (plain transit + HYL-74 walk+transit) need the city's GTFS feed.
+  const gated = { transit: c.has_transit ? `transit (${c.transit_operator || "transit"})` : "transit (n/a here)",
+                  mixed: c.has_transit ? "walk + transit" : "walk + transit (n/a here)" };
+  Object.entries(gated).forEach(([value, label]) => {
+    const opt = $("profile").querySelector(`option[value="${value}"]`);
+    if (!opt) return;
     opt.disabled = !c.has_transit;
-    opt.textContent = c.has_transit ? `transit (${c.transit_operator || "transit"})` : "transit (n/a here)";
-    if (!c.has_transit && val("profile") === "transit") $("profile").value = "foot";
-  }
+    opt.textContent = label;
+    if (!c.has_transit && val("profile") === value) $("profile").value = "foot";
+  });
   const rm = $("city-remove");
   if (rm) rm.hidden = !c.user_created;          // ✕ only for the user's own places
 }

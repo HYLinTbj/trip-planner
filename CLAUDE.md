@@ -160,6 +160,30 @@ as its own `buffer_min`/`total_buffer_min` (per stop: `travel_in` + `buffer_in`)
 never silently includes slack. `stop_buffer_min` is separate again: it reserves time inside the
 Time callback only and was never part of `travel_min`.
 
+The **`mixed` profile** (HYL-74) is the element-wise min of the foot and transit matrices
+(`get_mixed_matrix_min`; each half cached under its own key, the derived min not cached) plus
+a parallel per-arc mode matrix. The solver consumes the min like any matrix and annotates each
+stop's `mode_in` / each day's `return_mode` (keys absent for single-mode profiles); loaded
+trips get them merged back from the `trips.result` snapshot (no `trip_stops` column — the
+`buffer_in` precedent). Mode choice happens on the raw minutes, and `inflate_travel` is
+monotonic, so the travel buffer can't flip a winner. Mixed is Valhalla-only: `main._solve`
+422s it under OSRM (`osrm.py` carries import-safe seam stubs). `/route-geometry` accepts
+per-day `leg_modes` and then returns `{segments: [{mode, path}, …]}` per day, each leg routed
+with its own costing.
+
+### Post-hoc transit re-timing (`retime.py`, HYL-73 phase 1)
+The matrix prices every transit leg at ONE representative departure (`valhalla._depart`,
+weekday 10:00), so after a **feasible** `transit`/`mixed` solve `main._solve` re-queries each
+transit leg at its *actual* planned departure clock time (same service date) and attaches the
+drift as `out["retiming"]` — per stop `arrival_retimed_hhmm`/`delta_min` + `closes`/`pin`
+violations, per day the retimed return + day-end overrun. The canonical schedule is never
+touched: arrivals only ever shift later (`max` with planned — pins/window-openings hold), the
+HYL-72 buffers absorb drift before it shows, and a failed re-query silently keeps the matrix
+value. Live solve responses only — deliberately NOT merged into `_trip_out` (stale drift
+misleads); it reappears on reoptimize. The engine seam is `leg_seconds(a, b, depart_min)`
+(main builds it from `engine.transit_route_seconds` + `engine.depart_date`); OSRM is gated
+off (no transit).
+
 ### Multi-city + regional engines
 POIs/trips are scoped by `city_slug` in Postgres (composite PK `(city_slug, id)`), so
 switching city is a query, not a process swap. Each city row carries a `region` that
@@ -208,7 +232,8 @@ day's end, reachable via `/plan-route`/MCP) still render every node, not just a 
 
 ## Config (env; `.env` is gitignored and auto-sourced by the serve scripts)
 - `DATABASE_URL` — Postgres DSN (default `…@localhost:5432/tripplanner`).
-- `ROUTING_ENGINE` (valhalla|osrm), `ROUTE_PROFILE` (default mode, foot).
+- `ROUTING_ENGINE` (valhalla|osrm), `ROUTE_PROFILE` (default mode, foot; profiles:
+  foot | car | bicycle | transit | mixed — mixed = per-leg walk-vs-transit, HYL-74).
 - `VALHALLA_URL`, `VALHALLA_REGION_HOST`/`VALHALLA_REGION_URL_TEMPLATE`,
   `VALHALLA_SNAP_RADIUS`, `VALHALLA_DEPART` (transit departure).
 - `LLM_PROVIDER` (openai|anthropic), `LLM_MODEL`, `LLM_API_KEY`, `LLM_BASE_URL` — one

@@ -80,7 +80,7 @@ class Trip(Base):
     # HYL-69: per-day [start_min, end_min] windows (minutes from midnight), one entry per
     # day. A same-hours-every-day trip just repeats one window across the list.
     day_windows: Mapped[list] = mapped_column(JSON)
-    profile: Mapped[str] = mapped_column(String)          # foot | car | bicycle | transit
+    profile: Mapped[str] = mapped_column(String)          # foot | car | bicycle | transit | mixed (HYL-74)
     balance: Mapped[int] = mapped_column(Integer, default=0)
     # HYL-72: contingency buffers (all reserve real schedule time). travel_buffer_pct/_min pad
     # every leg (% and/or flat minutes); stop_buffer_min is a flat per-stop cushion.
