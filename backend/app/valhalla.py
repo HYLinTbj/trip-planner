@@ -125,6 +125,19 @@ def _depart() -> str:
     return f"{d.isoformat()}T10:00"
 
 
+def depart_date() -> str:
+    """The representative departure DATE (YYYY-MM-DD) — the day `_depart()` queries on.
+    HYL-73 re-timing pairs it with each leg's actual clock time, so retimed queries stay
+    on the same GTFS service day the matrix was built for."""
+    return _depart().split("T")[0]
+
+
+def transit_route_seconds(a, b, base_url: str, depart_iso: str) -> float | None:
+    """One A->B transit leg in SECONDS at a specific ISO departure (HYL-73 re-timing).
+    None when nothing routes at that hour — callers keep their matrix estimate."""
+    return _route_time(a, b, base_url, "multimodal", depart_iso)
+
+
 def _route_time(a, b, base_url: str, costing: str = "multimodal",
                 depart: str | None = None) -> float | None:
     """Travel time in SECONDS for one A->B pair via /route (avoids the matrix endpoint)."""
@@ -208,6 +221,41 @@ def route_geometry(
                 out.append(a)
             out.append(b)
     return out if any_real else None
+
+
+def route_geometry_segments(
+    coords: list[tuple[float, float]],
+    leg_modes: list[str],
+    base_url: str = VALHALLA_URL,
+) -> list[dict] | None:
+    """Per-leg (lat, lon) paths for a day whose legs use DIFFERENT modes (HYL-74 mixed
+    profile): one {"mode", "path"} segment per leg of `coords`, each routed with its
+    own costing (`leg_modes[i]` covers coords[i] -> coords[i+1]; transit legs get the
+    representative departure). No whole-day fast path — costings differ per leg.
+
+    Failure handling mirrors route_geometry's per-leg fallback: a failed pedestrian
+    leg is retried reversed and flipped (the Valhalla bug is directional); a leg that
+    fails every way degrades to a straight [a, b] segment so the day's path stays
+    continuous. Returns None only when no leg yields real geometry.
+    """
+    if len(coords) < 2 or len(leg_modes) != len(coords) - 1:
+        return None
+    segments: list[dict] = []
+    any_real = False
+    for (a, b), mode in zip(zip(coords, coords[1:]), leg_modes):
+        costing = costing_for(mode)
+        depart = _depart() if costing == "multimodal" else None
+        leg = _route_shape([a, b], base_url, costing, depart)
+        if not leg and costing in ("pedestrian", "bicycle"):
+            rev = _route_shape([b, a], base_url, costing, depart)
+            if rev:
+                leg = rev[::-1]
+        if leg:
+            any_real = True
+        else:
+            leg = [a, b]                     # straight segment keeps the day continuous
+        segments.append({"mode": mode, "path": leg})
+    return segments if any_real else None
 
 
 def _pairwise_matrix(coords, base_url: str, costing: str,

@@ -400,3 +400,55 @@ def test_no_buffer_when_raw_matrix_omitted():
     assert res["days"][0]["buffer_min"] == 0
     assert res["total_buffer_min"] == 0
     assert res["days"][0]["stops"][0]["buffer_in"] == 0
+
+
+# --- per-leg mode reporting (HYL-74 mixed profile) ----------------------------
+
+def _uniform_mode(n: int, mode: str) -> list[list[str]]:
+    return [[mode] * n for _ in range(n)]
+
+
+def test_mode_matrix_annotates_stops_and_return():
+    # Base trip with two POIs; a hand mode matrix marks every arc out of the base as
+    # transit and everything else as foot, so each leg's mode_in matches its arc.
+    pois = [make_poi(x, dwell_min=30) for x in ("a", "b")]
+    anchors, win, m = base_line(1, [1, 2])
+    n = len(m)
+    modes = _uniform_mode(n, "foot")
+    for j in range(n):                      # arcs leaving the start anchor (node 0)
+        modes[0][j] = "transit"
+    res = plan_trip(pois, m, anchors, win, time_limit_s=1, mode_matrix=modes)
+    assert res["feasible"] is True
+    day = res["days"][0]
+    assert day["stops"][0]["mode_in"] == "transit"     # base -> first stop
+    assert day["stops"][1]["mode_in"] == "foot"        # stop -> stop
+    assert day["return_mode"] == "foot"                # last stop -> end anchor
+
+
+def test_mode_keys_absent_without_mode_matrix():
+    # Single-mode profiles keep the exact existing response shape.
+    pois = [make_poi("a", dwell_min=30)]
+    anchors, win, m = base_line(1, [1])
+    res = plan_trip(pois, m, anchors, win, time_limit_s=1)
+    assert "mode_in" not in res["days"][0]["stops"][0]
+    assert "return_mode" not in res["days"][0]
+
+
+def test_mode_matrix_subset_survives_excluded_poi():
+    # Excluding a POI subsets the matrices; the mode matrix must stay aligned with the
+    # active nodes. POI 'b' (the middle column) is excluded; the arc into 'c' keeps the
+    # mode of its own (original) matrix cell, not b's.
+    pois = [make_poi(x, dwell_min=30) for x in ("a", "b", "c")]
+    anchors, win, m = base_line(1, [1, 2, 3])
+    n = len(m)
+    modes = _uniform_mode(n, "foot")
+    c_node = 2 + 2                       # 2 anchor nodes, then a, b, c -> c at index 4
+    for i in range(n):                   # every arc INTO 'c' is transit
+        modes[i][c_node] = "transit"
+    res = plan_trip(pois, m, anchors, win, time_limit_s=1, mode_matrix=modes,
+                    locks=[Lock(type="exclude", poi_id="b")])
+    assert res["feasible"] is True
+    by_id = {s["poi_id"]: s for d in res["days"] for s in d["stops"]}
+    assert set(by_id) == {"a", "c"}
+    assert by_id["c"]["mode_in"] == "transit"
+    assert by_id["a"]["mode_in"] == "foot"

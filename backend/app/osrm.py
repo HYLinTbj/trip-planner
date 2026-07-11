@@ -87,6 +87,29 @@ def route_geometry(
     return decode_polyline(data["routes"][0]["geometry"]) or None
 
 
+def route_geometry_segments(
+    coords: list[tuple[float, float]],
+    leg_modes: list[str],
+    base_url: str | None = None,
+) -> list[dict] | None:
+    """Per-leg mixed-mode geometry (HYL-74) is Valhalla-only — OSRM has no transit, and
+    the mixed profile is rejected upstream (main._solve 422s it). Import-safe stub so
+    engine.py's re-export works under ROUTING_ENGINE=osrm."""
+    return None
+
+
+def depart_date() -> str:
+    """Transit departure dates are a Valhalla concept (HYL-73 re-timing never runs under
+    OSRM — no transit); import-safe stub for engine.py's re-export."""
+    import datetime
+    return datetime.date.today().isoformat()
+
+
+def transit_route_seconds(a, b, base_url: str | None, depart_iso: str) -> float | None:
+    """OSRM has no transit; re-timing is gated off upstream. Import-safe stub."""
+    return None
+
+
 def to_minutes(durations: list[list[float | None]]) -> list[list[float | None]]:
     return [
         [round(s / 60, 1) if s is not None else None for s in row]

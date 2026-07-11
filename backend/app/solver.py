@@ -67,6 +67,7 @@ def plan_trip(
     locks: list[Lock] | None = None,
     stop_buffer_min: int = 0,
     raw_matrix_min: list[list[int]] | None = None,
+    mode_matrix: list[list[str]] | None = None,
 ) -> dict:
     """Solve an itinerary over per-day (start, end) anchors with per-day time windows.
 
@@ -88,6 +89,10 @@ def plan_trip(
       window. The Time dimension's horizon spans min(open)..max(close), and each day's
       own open/close is enforced on that day's start/end cumul — so a POI placed on a
       short day still can't overrun it (no per-day POI windows needed).
+    mode_matrix: HYL-74 mixed profile — a matrix parallel to matrix_min naming the
+      travel mode ("foot" | "transit") of each arc. When given, every stop gains a
+      `mode_in` and every day a `return_mode`; when None the response shape is
+      unchanged (single-mode profiles).
     """
     locks = locks or []
     if not day_anchors:
@@ -173,6 +178,9 @@ def plan_trip(
     # The raw (un-padded) matrix in the same layout, for honest travel reporting (HYL-92).
     raw = raw_matrix_min if raw_matrix_min is not None else matrix_min
     M_raw = [[raw[i][j] for j in idxs] for i in idxs]
+    # The per-arc travel mode in the same layout (HYL-74 mixed profile), if any.
+    Mode = ([[mode_matrix[i][j] for j in idxs] for i in idxs]
+            if mode_matrix is not None else None)
     n = len(active)
 
     # POI cumul domain: the union window across the whole horizon. Each day's tighter
@@ -273,11 +281,14 @@ def plan_trip(
                 buf = M[prev_node][node] - leg
                 day_travel += leg
                 day_buffer += buf
-                stops.append({
+                stop = {
                     "poi_id": poi.id, "name": poi.name, "arrival": arr,
                     "departure": arr + poi.dwell_min, "dwell": poi.dwell_min,
                     "travel_in": leg, "buffer_in": buf,
-                })
+                }
+                if Mode is not None:
+                    stop["mode_in"] = Mode[prev_node][node]
+                stops.append(stop)
                 prev_node = node
             idx = sol.Value(routing.NextVar(idx))
         end_node = manager.IndexToNode(routing.End(v))
@@ -285,12 +296,15 @@ def plan_trip(
         day_buffer += M[prev_node][end_node] - M_raw[prev_node][end_node]
         total_travel += day_travel
         total_buffer += day_buffer
-        days.append({
+        day_out = {
             "stops": stops,
             "return_min": sol.Value(time_dim.CumulVar(routing.End(v))),
             "travel_min": day_travel,
             "buffer_min": day_buffer,
-        })
+        }
+        if Mode is not None:
+            day_out["return_mode"] = Mode[prev_node][end_node]
+        days.append(day_out)
 
     dropped = [active[node - n_anchor].id
                for node in range(n_anchor, n_anchor + n) if node not in visited]

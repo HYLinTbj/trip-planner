@@ -154,3 +154,100 @@ def test_run_route_keeps_same_name_pois_from_different_cities_distinct(monkeypat
     assert set(stops) == {"denver:museum", "boulder:museum"}
     assert stops["denver:museum"]["lat"] == 10      # coordinates not cross-wired
     assert stops["boulder:museum"]["lat"] == 20
+
+
+# --- HYL-74 mixed profile wiring + HYL-73 retiming wiring (main._solve) --------
+
+def _line_matrix(coords, **kw):
+    return matrix_from_positions([0, 10, 3, 7], gap=10)
+
+
+def _uniform_modes(n, mode):
+    return [[mode] * n for _ in range(n)]
+
+
+def test_mixed_profile_uses_min_matrix_and_annotates_modes(monkeypatch):
+    monkeypatch.setattr(main.places, "region_for_points", lambda pts: "west")
+    monkeypatch.setattr(main, "get_matrix_min",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("wrong builder")))
+    monkeypatch.setattr(main, "get_mixed_matrix_min",
+                        lambda coords, **kw: (matrix_from_positions([0, 10, 3, 7], gap=10),
+                                              _uniform_modes(4, "transit")))
+    monkeypatch.setattr(main, "retime_plan", lambda *a, **k: None)
+
+    pois = [make_poi("p1", lat=3, lon=0), make_poi("p2", lat=7, lon=0)]
+    anchors = [((0, 0, "A"), (10, 0, "B"))]
+    res = main._run_route(pois, anchors, "09:00", "19:00", 5, 1, "mixed", [])
+
+    assert res["feasible"] is True
+    assert res["profile"] == "mixed"
+    day = res["days"][0]
+    assert all(s["mode_in"] == "transit" for s in day["stops"])
+    assert day["return_mode"] == "transit"
+
+
+def test_single_mode_profiles_have_no_mode_keys(monkeypatch):
+    monkeypatch.setattr(main.places, "region_for_points", lambda pts: "west")
+    monkeypatch.setattr(main, "get_matrix_min", _line_matrix)
+
+    pois = [make_poi("p1", lat=3, lon=0)]
+    anchors = [((0, 0, "A"), (10, 0, "B"))]
+    res = main._run_route(pois, anchors, "09:00", "19:00", 5, 1, "car", [])
+    assert "mode_in" not in res["days"][0]["stops"][0]
+    assert "return_mode" not in res["days"][0]
+
+
+def test_mixed_profile_rejected_under_osrm(monkeypatch):
+    monkeypatch.setattr(main.places, "region_for_points", lambda pts: "west")
+    monkeypatch.setattr(main, "ROUTING_ENGINE", "osrm")
+    pois = [make_poi("p1", lat=3, lon=0)]
+    anchors = [((0, 0, "A"), (10, 0, "B"))]
+    with pytest.raises(main.HTTPException) as exc:
+        main._run_route(pois, anchors, "09:00", "19:00", 5, 1, "mixed", [])
+    assert exc.value.status_code == 422
+
+
+def test_retiming_attached_for_transit_profile(monkeypatch):
+    monkeypatch.setattr(main.places, "region_for_points", lambda pts: "west")
+    monkeypatch.setattr(main, "get_matrix_min", _line_matrix)
+    captured = {}
+
+    def fake_retime(days, day_windows, by_id, pins, *, stop_buffer_min, leg_seconds):
+        captured["days"] = days
+        captured["stop_buffer_min"] = stop_buffer_min
+        return {"legs_retimed": 1, "violations": 0, "days": []}
+
+    monkeypatch.setattr(main, "retime_plan", fake_retime)
+    pois = [make_poi("p1", lat=3, lon=0)]
+    anchors = [((0, 0, "A"), (10, 0, "B"))]
+    res = main._run_route(pois, anchors, "09:00", "19:00", 5, 1, "transit", [],
+                          buffers=(0, 0, 7))
+    assert res["retiming"] == {"legs_retimed": 1, "violations": 0, "days": []}
+    assert captured["stop_buffer_min"] == 7
+    assert captured["days"] is res["days"]
+
+
+def test_retiming_skipped_for_foot_and_under_osrm(monkeypatch):
+    monkeypatch.setattr(main.places, "region_for_points", lambda pts: "west")
+    monkeypatch.setattr(main, "get_matrix_min", _line_matrix)
+    monkeypatch.setattr(main, "retime_plan",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not run")))
+
+    pois = [make_poi("p1", lat=3, lon=0)]
+    anchors = [((0, 0, "A"), (10, 0, "B"))]
+    res = main._run_route(pois, anchors, "09:00", "19:00", 5, 1, "foot", [])
+    assert "retiming" not in res
+
+    monkeypatch.setattr(main, "ROUTING_ENGINE", "osrm")
+    res = main._run_route(pois, anchors, "09:00", "19:00", 5, 1, "transit", [])
+    assert "retiming" not in res
+
+
+def test_retiming_none_result_leaves_response_unchanged(monkeypatch):
+    monkeypatch.setattr(main.places, "region_for_points", lambda pts: "west")
+    monkeypatch.setattr(main, "get_matrix_min", _line_matrix)
+    monkeypatch.setattr(main, "retime_plan", lambda *a, **k: None)
+    pois = [make_poi("p1", lat=3, lon=0)]
+    anchors = [((0, 0, "A"), (10, 0, "B"))]
+    res = main._run_route(pois, anchors, "09:00", "19:00", 5, 1, "transit", [])
+    assert "retiming" not in res
