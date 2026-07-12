@@ -209,3 +209,102 @@ def test_return_travel_min_retimed_emitted():
                        leg_seconds=const_minutes(90))
     assert "return_travel_min_retimed" not in res2["days"][0]
     assert res2["days"][1]["return_travel_min_retimed"] == 90
+
+
+# --- HYL-73 phase 2: apply_retimed_arcs (pure matrix write-back) ----------------
+
+from app.retime import apply_retimed_arcs
+
+# Node layout for one day: anchors (0, 1), POIs a=2, b=3.
+_ANCHORS = [(0, 1)]
+_NODE_OF = {"a": 2, "b": 3}
+
+
+def _raw4(v=60):
+    return [[0 if i == j else v for j in range(4)] for i in range(4)]
+
+
+def _plan_day(**over):
+    d = _two_stop_day()
+    d.update(over)
+    return d
+
+
+def _rt_day(leg_a, leg_b, leg_back=None):
+    rd = {"stops": [{"poi_id": "a", "travel_min_retimed": leg_a},
+                    {"poi_id": "b", "travel_min_retimed": leg_b}]}
+    if leg_back is not None:
+        rd["return_travel_min_retimed"] = leg_back
+    return rd
+
+
+def test_apply_writes_slower_arcs_with_max_rule():
+    raw = _raw4(60)
+    changed = apply_retimed_arcs(raw, [_rt_day(90, 45, leg_back=75)], [_plan_day()],
+                                 _NODE_OF, _ANCHORS)
+    assert raw[0][2] == 90            # start anchor -> a: slower, written
+    assert raw[2][3] == 60            # a -> b: retimed 45 is FASTER -> max rule keeps 60
+    assert raw[3][1] == 75            # b -> end anchor: written
+    assert changed == 2
+
+
+def test_apply_counts_only_real_changes_and_reaches_fixed_point():
+    raw = _raw4(60)
+    rt = [_rt_day(90, 45, leg_back=75)]
+    days = [_plan_day()]
+    assert apply_retimed_arcs(raw, rt, days, _NODE_OF, _ANCHORS) == 2
+    # applying the same numbers again changes nothing — the loop's fixed-point signal
+    assert apply_retimed_arcs(raw, rt, days, _NODE_OF, _ANCHORS) == 0
+
+
+def test_apply_gates_non_transit_days_and_foot_legs():
+    raw = _raw4(60)
+    # day gated to "foot" -> nothing written even though numbers differ
+    assert apply_retimed_arcs(raw, [_rt_day(90, 90, leg_back=90)], [_plan_day()],
+                              _NODE_OF, _ANCHORS, day_modes=["foot"]) == 0
+    assert raw == _raw4(60)
+    # a mixed day's foot leg is skipped; its transit leg is written
+    day = _plan_day()
+    day["stops"][0]["mode_in"] = "transit"
+    day["stops"][1]["mode_in"] = "foot"
+    day["return_mode"] = "foot"
+    changed = apply_retimed_arcs(raw, [_rt_day(90, 90, leg_back=90)], [day],
+                                 _NODE_OF, _ANCHORS, day_modes=["mixed"])
+    assert changed == 1
+    assert raw[0][2] == 90 and raw[2][3] == 60 and raw[3][1] == 60
+
+
+def test_apply_mixed_clamps_at_foot_time_and_flips_mode():
+    raw = _raw4(60)
+    foot = _raw4(80)                   # walking every arc takes 80
+    mode = [["transit"] * 4 for _ in range(4)]
+    day = _plan_day()
+    day["stops"][0]["mode_in"] = "transit"
+    day["stops"][1]["mode_in"] = "transit"
+    day["return_mode"] = "transit"
+    # retimed transit slower than walking -> clamp to foot time + flip the arc's mode
+    changed = apply_retimed_arcs(raw, [_rt_day(120, 70, leg_back=60)], [day],
+                                 _NODE_OF, _ANCHORS, foot=foot, mode_matrix=mode)
+    assert raw[0][2] == 80 and mode[0][2] == "foot"      # clamped + flipped
+    assert raw[2][3] == 70 and mode[2][3] == "transit"   # still faster than walking
+    assert raw[3][1] == 60                               # unchanged (same value)
+    assert changed >= 2
+
+
+def test_apply_skips_empty_days_and_missing_return():
+    raw = _raw4(60)
+    empty = _day([], travel_min=30, return_hhmm="09:30")
+    rd = {"stops": []}                # retime emits no return_travel_min_retimed here
+    assert apply_retimed_arcs(raw, [rd], [empty], {}, _ANCHORS) == 0
+    assert raw == _raw4(60)
+
+
+def test_apply_maps_city_qualified_ids():
+    # Route-mode pools use "city:id" ids — node_of speaks the same qualified ids.
+    raw = _raw4(60)
+    day = _plan_day()
+    for s in day["stops"]:
+        s["poi_id"] = f"denver:{s['poi_id']}"
+    rt = [_rt_day(90, 90, leg_back=90)]
+    node_of = {"denver:a": 2, "denver:b": 3}
+    assert apply_retimed_arcs(raw, rt, [day], node_of, _ANCHORS) == 3

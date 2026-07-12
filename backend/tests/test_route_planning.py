@@ -223,7 +223,8 @@ def test_retiming_attached_for_transit_profile(monkeypatch):
     anchors = [((0, 0, "A"), (10, 0, "B"))]
     res = main._run_route(pois, anchors, "09:00", "19:00", 5, 1, "transit", [],
                           buffers=(0, 0, 7))
-    assert res["retiming"] == {"legs_retimed": 1, "violations": 0, "days": []}
+    # clean retiming -> no re-solve; the block gains the HYL-73 phase-2 iteration count
+    assert res["retiming"] == {"legs_retimed": 1, "violations": 0, "days": [], "iterations": 1}
     assert captured["stop_buffer_min"] == 7
     assert captured["days"] is res["days"]
 
@@ -335,3 +336,93 @@ def test_retiming_gate_fires_when_any_day_is_transit(monkeypatch):
     main._run_route(pois, anchors, "09:00", "19:00", 5, 1, "foot", [],
                     day_modes=["foot", "transit"])
     assert captured["day_modes"] == ["foot", "transit"]
+
+
+# --- HYL-73 phase 2: the time-aware re-solve loop ------------------------------
+
+def _rt(violations, delta):
+    """A minimal retiming dict the loop's max_delta/score can read."""
+    return {"legs_retimed": 1, "violations": violations,
+            "days": [{"stops": [{"delta_min": delta}], "return_delta_min": 0}]}
+
+
+def _loop_harness(monkeypatch, retime_script, apply_changed=1, second_infeasible=False):
+    """Wire _run_route for a transit solve with scripted retime_plan outputs and a fake
+    apply_retimed_arcs. Returns (result, counters)."""
+    monkeypatch.setattr(main.places, "region_for_points", lambda pts: "west")
+    fake_matrix = matrix_from_positions([0, 10, 3, 7], gap=10)
+    monkeypatch.setattr(main, "get_matrix_min", lambda coords, **kw: fake_matrix)
+
+    counters = {"solves": 0, "applies": 0, "raw_seen": []}
+    real_plan_trip = main.plan_trip
+
+    def counting_plan_trip(*a, **kw):
+        counters["solves"] += 1
+        if second_infeasible and counters["solves"] >= 2:
+            return {"feasible": False, "reason": "boom", "days": [],
+                    "dropped": [], "auto_dropped": [],
+                    "total_travel_min": 0, "total_buffer_min": 0}
+        return real_plan_trip(*a, **kw)
+
+    monkeypatch.setattr(main, "plan_trip", counting_plan_trip)
+
+    script = list(retime_script)
+
+    def fake_retime(days, day_windows, by_id, pins, *, stop_buffer_min, leg_seconds,
+                    day_modes=None):
+        return script.pop(0) if script else _rt(0, 0)
+
+    monkeypatch.setattr(main, "retime_plan", fake_retime)
+
+    def fake_apply(raw, rt_days, days, node_of, day_anchor_nodes, *, day_modes=None,
+                   foot=None, mode_matrix=None):
+        counters["applies"] += 1
+        counters["raw_seen"].append(raw)
+        return apply_changed
+
+    monkeypatch.setattr(main, "apply_retimed_arcs", fake_apply)
+
+    pois = [make_poi("p1", lat=3, lon=0), make_poi("p2", lat=7, lon=0)]
+    anchors = [((0, 0, "A"), (10, 0, "B"))]
+    res = main._run_route(pois, anchors, "09:00", "19:00", 5, 1, "transit", [])
+    counters["fake_matrix"] = fake_matrix
+    return res, counters
+
+
+def test_loop_converges_on_second_solve(monkeypatch):
+    res, c = _loop_harness(monkeypatch, [_rt(1, 30), _rt(0, 0)])
+    assert c["solves"] == 2
+    assert res["retiming"]["violations"] == 0
+    assert res["retiming"]["iterations"] == 2
+
+
+def test_loop_keeps_best_when_resolve_infeasible(monkeypatch):
+    res, c = _loop_harness(monkeypatch, [_rt(1, 30)], second_infeasible=True)
+    assert res["feasible"] is True                      # solve 1's plan survives
+    assert res["retiming"]["violations"] == 1           # with its honest phase-1 view
+    assert c["solves"] == 2
+
+
+def test_loop_keeps_best_when_iterations_get_worse(monkeypatch):
+    res, c = _loop_harness(monkeypatch, [_rt(1, 30), _rt(2, 30), _rt(3, 30)])
+    assert c["solves"] == 1 + main.RETIME_MAX_RESOLVES  # ran to the cap
+    assert res["retiming"]["violations"] == 1           # solve 1 stayed the best
+
+
+def test_loop_fixed_point_stops_after_one_solve(monkeypatch):
+    res, c = _loop_harness(monkeypatch, [_rt(1, 30)], apply_changed=0)
+    assert c["solves"] == 1 and c["applies"] == 1
+    assert res["retiming"]["iterations"] == 1
+
+
+def test_loop_not_entered_when_drift_is_small(monkeypatch):
+    res, c = _loop_harness(monkeypatch, [_rt(0, main.RETIME_DELTA_OK_MIN - 1)])
+    assert c["solves"] == 1 and c["applies"] == 0
+    assert res["retiming"]["iterations"] == 1
+
+
+def test_loop_copies_raw_matrix_before_writing(monkeypatch):
+    # With zero buffers inflate_travel aliases the raw matrix; the loop must hand
+    # apply_retimed_arcs a COPY, never the object the cache/engine returned.
+    res, c = _loop_harness(monkeypatch, [_rt(1, 30), _rt(0, 0)])
+    assert c["raw_seen"] and all(r is not c["fake_matrix"] for r in c["raw_seen"])

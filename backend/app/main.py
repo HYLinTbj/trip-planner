@@ -32,7 +32,7 @@ from .geocode import reverse as geocode_reverse, search as geocode_search
 from .llm import LLMNotConfigured, propose_candidates
 from .matrix import get_matrix_min, get_mixed_matrix_min, inflate_travel
 from .models import DayAnchor, DayWindow, Lock, POICreate, SuggestRequest
-from .retime import retime_plan
+from .retime import apply_retimed_arcs, retime_plan
 from .solver import hhmm_to_min, min_to_hhmm, plan_trip
 
 app = FastAPI(title="Trip Planner")
@@ -49,6 +49,12 @@ BASE_NAME = os.environ.get("BASE_NAME", "Kyoto Station")
 CITY_LABEL = os.environ.get("CITY_LABEL", "")
 # City the un-parameterized endpoints fall back to (phase-3 UI passes ?city=).
 DEFAULT_CITY = os.environ.get("DEFAULT_CITY", "denver")
+
+# HYL-73 phase 2: the time-aware re-solve loop. Extra solves allowed beyond the first
+# (0 disables the loop entirely — phase-1 reporting still runs), and the max retimed
+# drift (minutes) tolerated without triggering a re-solve.
+RETIME_MAX_RESOLVES = int(os.environ.get("RETIME_MAX_RESOLVES", "2"))
+RETIME_DELTA_OK_MIN = int(os.environ.get("RETIME_DELTA_OK_MIN", "5"))
 
 
 @app.get("/health")
@@ -270,17 +276,17 @@ def _solve(pois, anchors, day_windows, balance, time_limit, profile, base_url, l
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"Routing engine unreachable: {exc}") from exc
 
-    if day_modes:
-        day_matrices = [{"matrix_min": mats[m]["inflated"], "raw_matrix_min": mats[m]["raw"],
-                         "mode_matrix": mats[m]["mode"]} for m in modes]
-        res = plan_trip(pois, None, day_anchors, day_windows, time_limit, balance=balance,
-                        locks=locks, stop_buffer_min=stop_buffer_min,
-                        day_matrices=day_matrices)
-    else:                                     # scalar profile: today's exact single-matrix path
-        m0 = mats[modes[0]]
-        res = plan_trip(pois, m0["inflated"], day_anchors, day_windows, time_limit,
-                        balance=balance, locks=locks, stop_buffer_min=stop_buffer_min,
-                        raw_matrix_min=m0["raw"], mode_matrix=m0["mode"])
+    def solve() -> dict:
+        if day_modes:
+            day_matrices = [{"matrix_min": mats[m]["inflated"], "raw_matrix_min": mats[m]["raw"],
+                             "mode_matrix": mats[m]["mode"]} for m in modes]
+            return plan_trip(pois, None, day_anchors, day_windows, time_limit, balance=balance,
+                             locks=locks, stop_buffer_min=stop_buffer_min,
+                             day_matrices=day_matrices)
+        m0 = mats[modes[0]]                   # scalar profile: today's exact single-matrix path
+        return plan_trip(pois, m0["inflated"], day_anchors, day_windows, time_limit,
+                         balance=balance, locks=locks, stop_buffer_min=stop_buffer_min,
+                         raw_matrix_min=m0["raw"], mode_matrix=m0["mode"])
 
     def stop_out(s: dict) -> dict:
         p = by_id[s["poi_id"]]
@@ -290,56 +296,133 @@ def _solve(pois, anchors, day_windows, balance, time_limit, profile, base_url, l
             "departure_hhmm": min_to_hhmm(s["departure"]),
         }
 
-    out = {
-        "feasible": res.get("feasible", True),
-        "reason": res.get("reason"),
-        "days": [
-            {
-                "stops": [stop_out(s) for s in d["stops"]],
-                "return_hhmm": min_to_hhmm(d["return_min"]),
-                "travel_min": d["travel_min"],
-                "buffer_min": d["buffer_min"],   # HYL-92: reserved travel padding, kept distinct from travel
-                "day_start": min_to_hhmm(day_windows[i][0]),
-                "day_end": min_to_hhmm(day_windows[i][1]),
-                "start": {"lat": anchors[i][0][0], "lon": anchors[i][0][1], "name": anchors[i][0][2]},
-                "end": {"lat": anchors[i][1][0], "lon": anchors[i][1][1], "name": anchors[i][1][2]},
-                # HYL-74: the mode of the leg to the day's end anchor (mixed profile only)
-                **({"return_mode": d["return_mode"]} if "return_mode" in d else {}),
-                # HYL-74 tier 2: this day's own travel mode (only when day_modes were given)
-                **({"mode": modes[i]} if day_modes else {}),
-            }
-            for i, d in enumerate(res["days"])
-        ],
-        "dropped": [
-            {"poi_id": pid, "name": by_id[pid].name, "lat": by_id[pid].lat,
-             "lon": by_id[pid].lon, "importance": by_id[pid].importance}
-            for pid in (res["dropped"] + res["auto_dropped"])
-        ],
-        "total_travel_min": res["total_travel_min"],
-        "total_buffer_min": res["total_buffer_min"],   # HYL-92: total reserved travel padding
-        "profile": profile or DEFAULT_PROFILE,   # the solved costing, so /route-geometry matches it
-    }
-    if base is not None:                      # base trips still expose a single "base"
-        out["base"] = {"lat": base[0], "lon": base[1]}
+    def shape(res: dict) -> dict:
+        out = {
+            "feasible": res.get("feasible", True),
+            "reason": res.get("reason"),
+            "days": [
+                {
+                    "stops": [stop_out(s) for s in d["stops"]],
+                    "return_hhmm": min_to_hhmm(d["return_min"]),
+                    "travel_min": d["travel_min"],
+                    "buffer_min": d["buffer_min"],   # HYL-92: reserved travel padding, kept distinct from travel
+                    "day_start": min_to_hhmm(day_windows[i][0]),
+                    "day_end": min_to_hhmm(day_windows[i][1]),
+                    "start": {"lat": anchors[i][0][0], "lon": anchors[i][0][1], "name": anchors[i][0][2]},
+                    "end": {"lat": anchors[i][1][0], "lon": anchors[i][1][1], "name": anchors[i][1][2]},
+                    # HYL-74: the mode of the leg to the day's end anchor (mixed profile only)
+                    **({"return_mode": d["return_mode"]} if "return_mode" in d else {}),
+                    # HYL-74 tier 2: this day's own travel mode (only when day_modes were given)
+                    **({"mode": modes[i]} if day_modes else {}),
+                }
+                for i, d in enumerate(res["days"])
+            ],
+            "dropped": [
+                {"poi_id": pid, "name": by_id[pid].name, "lat": by_id[pid].lat,
+                 "lon": by_id[pid].lon, "importance": by_id[pid].importance}
+                for pid in (res["dropped"] + res["auto_dropped"])
+            ],
+            "total_travel_min": res["total_travel_min"],
+            "total_buffer_min": res["total_buffer_min"],   # HYL-92: total reserved travel padding
+            "profile": profile or DEFAULT_PROFILE,   # the solved costing, so /route-geometry matches it
+        }
+        if base is not None:                  # base trips still expose a single "base"
+            out["base"] = {"lat": base[0], "lon": base[1]}
+        return out
+
+    out = shape(solve())
 
     # HYL-73 phase 1: the matrix priced every transit leg at ONE representative departure;
     # re-query each transit leg at its actual planned clock time and surface the drift as
     # a parallel view + warnings. Best-effort and Valhalla-only (OSRM has no transit);
     # canonical numbers stay untouched. Gated per day under day_modes (HYL-74 tier 2):
     # only transit/mixed days are re-timed.
-    if out["feasible"] and any(m in ("transit", "mixed") for m in modes) \
-            and ROUTING_ENGINE != "osrm":
-        def leg_seconds(a, b, depart_min):
-            depart = f"{engine_depart_date()}T{min_to_hhmm(depart_min % 1440)}"
-            return engine_transit_route_seconds(a, b, base_url, depart)
+    if not (out["feasible"] and any(m in ("transit", "mixed") for m in modes)
+            and ROUTING_ENGINE != "osrm"):
+        return out
 
-        pins = {lk.poi_id: hhmm_to_min(lk.time) for lk in locks
-                if lk.type == "pin" and lk.time}
-        retiming = retime_plan(out["days"], day_windows, by_id, pins,
-                               stop_buffer_min=stop_buffer_min, leg_seconds=leg_seconds,
-                               day_modes=modes if day_modes else None)
-        if retiming is not None:
-            out["retiming"] = retiming
+    def leg_seconds(a, b, depart_min):
+        depart = f"{engine_depart_date()}T{min_to_hhmm(depart_min % 1440)}"
+        return engine_transit_route_seconds(a, b, base_url, depart)
+
+    pins = {lk.poi_id: hhmm_to_min(lk.time) for lk in locks
+            if lk.type == "pin" and lk.time}
+
+    def retime(o: dict) -> dict | None:
+        return retime_plan(o["days"], day_windows, by_id, pins,
+                           stop_buffer_min=stop_buffer_min, leg_seconds=leg_seconds,
+                           day_modes=modes if day_modes else None)
+
+    retiming = retime(out)
+    if retiming is None:
+        return out
+
+    # HYL-73 phase 2: feed the retimed leg minutes BACK into the matrix and re-solve, so
+    # the schedule (order + drops) adapts to real departure-time transit — not just the
+    # report. Solution-leg re-pricing: only chosen arcs are updated (max rule — arcs never
+    # get faster), unchosen arcs keep the representative estimate; iterate to a cap and
+    # keep the best solution seen (fewest violations, then least drift). Solve 1 seeds
+    # `best`, so the response is never worse than the phase-1 output.
+    def max_delta(rt: dict) -> int:
+        return max([s["delta_min"] for d in rt["days"] for s in d["stops"]]
+                   + [d["return_delta_min"] for d in rt["days"]], default=0)
+
+    def score(rt: dict) -> tuple[int, int]:
+        return (rt["violations"],
+                sum(s["delta_min"] for d in rt["days"] for s in d["stops"])
+                + sum(d["return_delta_min"] for d in rt["days"]))
+
+    node_of = {p.id: 2 * len(anchors) + k for k, p in enumerate(pois)}
+    transit_modes = [m for m in dict.fromkeys(modes) if m in ("transit", "mixed")]
+    foot_matrix = None                        # the mixed clamp's reference; a free cache hit
+    best = (out, retiming)
+    resolves = 0
+    copied = False
+    while (retiming["violations"] > 0 or max_delta(retiming) >= RETIME_DELTA_OK_MIN) \
+            and resolves < RETIME_MAX_RESOLVES:
+        if not copied:
+            # Defensive copies before the first write: with zero buffers inflate_travel
+            # returns the raw object itself, and the raw/mode matrices must not leak
+            # retimed values outside this solve.
+            for m in transit_modes:
+                mats[m]["raw"] = [row[:] for row in mats[m]["raw"]]
+                if mats[m]["mode"] is not None:
+                    mats[m]["mode"] = [row[:] for row in mats[m]["mode"]]
+            copied = True
+        if "mixed" in transit_modes and foot_matrix is None:
+            foot_matrix = get_matrix_min(coords, profile="foot", cache_path=str(CACHE_PATH),
+                                         base_url=base_url)
+        changed = 0
+        for m in transit_modes:
+            # Each day's legs write into ITS mode's matrix; a synthetic gate keeps the
+            # other entries' days out (their mode string won't pass the transit check).
+            gate = [dm if dm == m else "foot" for dm in modes] if day_modes else None
+            changed += apply_retimed_arcs(
+                mats[m]["raw"], retiming["days"], out["days"], node_of, day_anchors,
+                day_modes=gate,
+                foot=foot_matrix if m == "mixed" else None,
+                mode_matrix=mats[m]["mode"])
+        if changed == 0:                      # fixed point — nothing new learned
+            break
+        for m in transit_modes:
+            mats[m]["inflated"] = inflate_travel(mats[m]["raw"],
+                                                 travel_buffer_pct, travel_buffer_min)
+        out2 = shape(solve())
+        resolves += 1
+        if not out2["feasible"]:              # slower arcs broke a lock — keep best
+            break
+        rt2 = retime(out2)
+        if rt2 is None:                       # e.g. every leg flipped to foot — perfect
+            best = (out2, None)
+            break
+        if score(rt2) < score(best[1]):
+            best = (out2, rt2)
+        out, retiming = out2, rt2             # continue from the newest state
+
+    out, retiming = best
+    if retiming is not None:
+        retiming["iterations"] = 1 + resolves   # total solves this response reflects
+        out["retiming"] = retiming
     return out
 
 

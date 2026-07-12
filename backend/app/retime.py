@@ -150,3 +150,60 @@ def retime_plan(
         "violations": violations,
         "days": out_days,
     }
+
+
+def apply_retimed_arcs(
+    raw: list[list[int]],
+    retiming_days: list[dict],
+    days: list[dict],
+    node_of: dict[str, int],
+    day_anchor_nodes: list[tuple[int, int]],
+    *,
+    day_modes: list[str] | None = None,
+    foot: list[list[int]] | None = None,
+    mode_matrix: list[list[str]] | None = None,
+) -> int:
+    """HYL-73 phase 2: write a solve's retimed transit-leg minutes back into the RAW
+    minute matrix, so the next solve prices those arcs at their real departure times.
+    Pure and engine-free — the numbers come from `retime_plan`'s output. Returns the
+    count of arcs whose value actually moved (the re-solve loop's fixed-point signal).
+
+    Writes use the MAX rule (`raw[a][b] = max(raw[a][b], retimed)`) — arcs only ever
+    get slower, mirroring retime's arrivals-only-shift-later rule, so values are
+    monotone non-decreasing across iterations and can't oscillate. For a mixed
+    matrix pass `foot` + `mode_matrix`: a re-timed transit arc that reaches the foot
+    time is clamped to it and its mode flipped to "foot" (min-matrix invariant — a
+    real traveler would walk).
+
+    raw: the FULL-coords matrix to mutate (the caller picks the day's mode matrix
+      under per-day modes and copies it first — `inflate_travel` may alias).
+    days/retiming_days: main._solve's shaped days and retime_plan's aligned output.
+    node_of: poi_id -> matrix node index; day_anchor_nodes: per-day (start, end).
+    """
+    changed = 0
+
+    def write(a: int, b: int, retimed: int) -> None:
+        nonlocal changed
+        new = max(raw[a][b], retimed)
+        if foot is not None and new >= foot[a][b]:
+            new = foot[a][b]
+            if mode_matrix is not None and mode_matrix[a][b] != "foot":
+                mode_matrix[a][b] = "foot"
+                changed += 1
+        if new != raw[a][b]:
+            raw[a][b] = new
+            changed += 1
+
+    for di, (d, rd) in enumerate(zip(days, retiming_days)):
+        if day_modes is not None and day_modes[di] not in ("transit", "mixed"):
+            continue
+        prev = day_anchor_nodes[di][0]
+        for s, rs in zip(d["stops"], rd["stops"]):
+            node = node_of[s["poi_id"]]
+            if s.get("mode_in", "transit") == "transit":
+                write(prev, node, rs["travel_min_retimed"])
+            prev = node
+        if d["stops"] and "return_travel_min_retimed" in rd \
+                and d.get("return_mode", "transit") == "transit":
+            write(prev, day_anchor_nodes[di][1], rd["return_travel_min_retimed"])
+    return changed
