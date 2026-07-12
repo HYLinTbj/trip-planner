@@ -224,3 +224,140 @@ def test_route_geometry_endpoint_nulls_degenerate_day(monkeypatch):
     req = main.RouteGeometryRequest(mode="base", days=[[(0, 0), (1, 1)], [(2, 2)]])
     out = main.route_geometry(req, db=None)
     assert out["days"] == [[(9.0, 9.0)], None]
+
+
+# --- valhalla.route_geometry_segments (HYL-74 mixed per-leg geometry) ---------
+
+def test_valhalla_segments_uses_per_leg_costing_and_depart(monkeypatch):
+    bodies = []
+
+    def fake_post(url, json=None, timeout=None):
+        bodies.append(json)
+        return FakeResp({"trip": {"legs": [{"shape": "S"}]}})
+
+    monkeypatch.setattr(valhalla.httpx, "post", fake_post)
+    monkeypatch.setattr(valhalla, "decode_polyline", lambda s, *a, **k: [(0.0, 0.0), (1.0, 1.0)])
+    monkeypatch.setattr(valhalla, "_depart", lambda: "2026-07-13T10:00")
+
+    out = valhalla.route_geometry_segments(
+        [(0, 0), (1, 1), (2, 2)], ["foot", "transit"], "http://v")
+    assert [s["mode"] for s in out] == ["foot", "transit"]
+    assert bodies[0]["costing"] == "pedestrian" and "date_time" not in bodies[0]
+    assert bodies[1]["costing"] == "multimodal"
+    assert bodies[1]["date_time"] == {"type": 1, "value": "2026-07-13T10:00"}
+
+
+def test_valhalla_segments_retries_failed_foot_leg_reversed(monkeypatch):
+    calls = []
+
+    def fake_post(url, json=None, timeout=None):
+        locs = [(l["lat"], l["lon"]) for l in json["locations"]]
+        calls.append(locs)
+        if locs == [(0, 0), (1, 1)]:                 # forward pedestrian leg 500s
+            raise RuntimeError("boom")
+        return FakeResp({"trip": {"legs": [{"shape": "S"}]}})
+
+    monkeypatch.setattr(valhalla.httpx, "post", fake_post)
+    monkeypatch.setattr(valhalla, "decode_polyline", lambda s, *a, **k: [(1.0, 1.0), (0.0, 0.0)])
+
+    out = valhalla.route_geometry_segments([(0, 0), (1, 1)], ["foot"], "http://v")
+    assert calls == [[(0, 0), (1, 1)], [(1, 1), (0, 0)]]      # reversed retry
+    assert out[0]["path"] == [(0.0, 0.0), (1.0, 1.0)]         # flipped back
+
+
+def test_valhalla_segments_degrades_dead_leg_to_straight_segment(monkeypatch):
+    def fake_post(url, json=None, timeout=None):
+        locs = [(l["lat"], l["lon"]) for l in json["locations"]]
+        if (0, 0) in locs:                            # both directions of leg 0 fail
+            raise RuntimeError("boom")
+        return FakeResp({"trip": {"legs": [{"shape": "S"}]}})
+
+    monkeypatch.setattr(valhalla.httpx, "post", fake_post)
+    monkeypatch.setattr(valhalla, "decode_polyline", lambda s, *a, **k: [(1.0, 1.0), (2.0, 2.0)])
+    monkeypatch.setattr(valhalla, "_depart", lambda: "2026-07-13T10:00")
+
+    out = valhalla.route_geometry_segments([(0, 0), (1, 1), (2, 2)], ["transit", "transit"], "http://v")
+    assert out[0]["path"] == [(0, 0), (1, 1)]         # straight fallback keeps the day continuous
+    assert out[1]["path"] == [(1.0, 1.0), (2.0, 2.0)]
+
+
+def test_valhalla_segments_all_dead_returns_none(monkeypatch):
+    def fake_post(url, json=None, timeout=None):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(valhalla.httpx, "post", fake_post)
+    assert valhalla.route_geometry_segments([(0, 0), (1, 1)], ["transit"], "http://v") is None
+
+
+def test_valhalla_segments_rejects_misaligned_modes():
+    assert valhalla.route_geometry_segments([(0, 0), (1, 1)], ["foot", "foot"], "http://v") is None
+    assert valhalla.route_geometry_segments([(0, 0)], [], "http://v") is None
+
+
+def test_osrm_segments_stub_returns_none():
+    assert osrm.route_geometry_segments([(0, 0), (1, 1)], ["foot"]) is None
+
+
+# --- /route-geometry with leg_modes (HYL-74) ----------------------------------
+
+def test_route_geometry_endpoint_leg_modes_returns_segments(monkeypatch):
+    monkeypatch.setattr(main, "_engine_url", lambda city, db: "http://city-engine")
+    monkeypatch.setattr(main, "engine_route_geometry_segments",
+                        lambda coords, modes, url: [{"mode": m, "path": [(0.0, 0.0)]} for m in modes])
+    monkeypatch.setattr(main, "engine_route_geometry",
+                        lambda coords, profile, url: [(9.0, 9.0)])
+
+    req = main.RouteGeometryRequest(
+        mode="base", days=[[(0, 0), (1, 1), (2, 2)], [(3, 3), (4, 4)]],
+        leg_modes=[["foot", "transit"], None])        # 2nd day: old single-path shape
+    out = main.route_geometry(req, db=None)
+    assert out["days"][0] == {"segments": [{"mode": "foot", "path": [(0.0, 0.0)]},
+                                           {"mode": "transit", "path": [(0.0, 0.0)]}]}
+    assert out["days"][1] == [(9.0, 9.0)]
+
+
+def test_route_geometry_endpoint_leg_modes_null_when_engine_fails(monkeypatch):
+    monkeypatch.setattr(main, "_engine_url", lambda city, db: "http://city-engine")
+    monkeypatch.setattr(main, "engine_route_geometry_segments", lambda coords, modes, url: None)
+    req = main.RouteGeometryRequest(mode="base", days=[[(0, 0), (1, 1)]], leg_modes=[["transit"]])
+    assert main.route_geometry(req, db=None)["days"] == [None]
+
+
+def test_route_geometry_endpoint_leg_modes_validation(monkeypatch):
+    monkeypatch.setattr(main, "_engine_url", lambda city, db: "http://city-engine")
+    # wrong day count
+    with pytest.raises(main.HTTPException) as e1:
+        main.route_geometry(main.RouteGeometryRequest(
+            mode="base", days=[[(0, 0), (1, 1)]], leg_modes=[["foot"], ["foot"]]), db=None)
+    assert e1.value.status_code == 422
+    # wrong per-day leg count
+    with pytest.raises(main.HTTPException) as e2:
+        main.route_geometry(main.RouteGeometryRequest(
+            mode="base", days=[[(0, 0), (1, 1), (2, 2)]], leg_modes=[["foot"]]), db=None)
+    assert e2.value.status_code == 422
+    # unknown mode value ("mixed" is a day-level profile — its legs are foot/transit)
+    with pytest.raises(main.HTTPException) as e3:
+        main.route_geometry(main.RouteGeometryRequest(
+            mode="base", days=[[(0, 0), (1, 1)]], leg_modes=[["mixed"]]), db=None)
+    assert e3.value.status_code == 422
+
+
+def test_route_geometry_endpoint_uniform_day_short_circuits_to_one_chain_call(monkeypatch):
+    # HYL-74 tier 2: a uniform-mode day (per-day modes send leg_modes for every day)
+    # keeps the single whole-chain /route call and the old single-path shape — one
+    # engine call instead of one per leg.
+    monkeypatch.setattr(main, "_engine_url", lambda city, db: "http://city-engine")
+    calls = []
+
+    def fake_chain(coords, profile, url):
+        calls.append((len(coords), profile))
+        return [(9.0, 9.0)]
+
+    monkeypatch.setattr(main, "engine_route_geometry", fake_chain)
+    monkeypatch.setattr(main, "engine_route_geometry_segments",
+                        lambda *a: (_ for _ in ()).throw(AssertionError("per-leg path not needed")))
+    req = main.RouteGeometryRequest(mode="base", days=[[(0, 0), (1, 1), (2, 2)]],
+                                    leg_modes=[["car", "car"]])
+    out = main.route_geometry(req, db=None)
+    assert out["days"][0] == [(9.0, 9.0)]          # old single-path shape
+    assert calls == [(3, "car")]                   # ONE whole-chain call, day's own mode

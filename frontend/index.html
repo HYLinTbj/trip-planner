@@ -117,6 +117,7 @@
               <option value="foot" selected>walking</option>
               <option value="car">driving</option>
               <option value="transit">transit</option>
+              <option value="mixed">walk + transit</option>
             </select>
           </label>
         </div>
@@ -127,6 +128,14 @@
           <ol id="day-windows" class="day-windows"></ol>
           <p class="hint muted">Each day's own start &amp; end — e.g. an early start, or a
             late, chill day. Re-optimize to apply.</p>
+        </div>
+        <label class="perday-toggle">
+          <input type="checkbox" id="permode" /> 🚌 Customize each day's travel mode
+        </label>
+        <div id="permode-panel" hidden>
+          <ol id="day-modes" class="day-windows"></ol>
+          <p class="hint muted">Each day's own mode — e.g. drive the day-trip, ride
+            transit downtown. Re-optimize to apply.</p>
         </div>
         <label class="perday-toggle">
           <input type="checkbox" id="buffers-on" /> 🛟 Add contingency buffers

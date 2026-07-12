@@ -141,6 +141,13 @@ Two **contingency buffers** (HYL-72) reserve real schedule time: `stop_buffer_mi
 per-stop pad **inside the time callback only** — it pushes later arrivals without shrinking
 opening-hours windows or the reported visit duration (so it's distinct from bumping `dwell`);
 the per-leg **travel buffer** is folded into the matrix upstream (see `matrix.py`).
+**Per-day travel modes** (HYL-74 tier 2): `plan_trip` optionally takes `day_matrices` — one
+`{matrix_min, raw_matrix_min, mode_matrix}` per day, overriding the scalar matrix args — and
+registers one travel/time callback pair per *distinct* matrix triple, bound per vehicle
+(`SetArcCostEvaluatorOfVehicle` + `AddDimensionWithVehicleTransits`; the single-matrix solve
+is the degenerate case and produces identical output). Days sharing a mode must share the
+same matrix objects. The API takes `day_modes` (one profile per day, validated like
+`day_windows`; None = trip-wide profile), persisted as a nullable JSON `trips.day_modes`.
 
 ### Travel-time matrix (`matrix.py`)
 Builds the integer-minute matrix the solver consumes (anchor/depot nodes first, then POIs).
@@ -159,6 +166,43 @@ also receives the **raw** matrix (`raw_matrix_min`), so reporting splits the two
 as its own `buffer_min`/`total_buffer_min` (per stop: `travel_in` + `buffer_in`) — so "travel"
 never silently includes slack. `stop_buffer_min` is separate again: it reserves time inside the
 Time callback only and was never part of `travel_min`.
+
+The **`mixed` profile** (HYL-74) is the element-wise min of the foot and transit matrices
+(`get_mixed_matrix_min`; each half cached under its own key, the derived min not cached) plus
+a parallel per-arc mode matrix. The solver consumes the min like any matrix and annotates each
+stop's `mode_in` / each day's `return_mode` (keys absent for single-mode profiles); loaded
+trips get them merged back from the `trips.result` snapshot (no `trip_stops` column — the
+`buffer_in` precedent). Mode choice happens on the raw minutes, and `inflate_travel` is
+monotonic, so the travel buffer can't flip a winner. Mixed is Valhalla-only: `main._solve`
+422s it under OSRM (`osrm.py` carries import-safe seam stubs). `/route-geometry` accepts
+per-day `leg_modes` and then returns `{segments: [{mode, path}, …]}` per day, each leg routed
+with its own costing.
+
+### Time-aware transit (`retime.py`, HYL-73)
+The matrix prices every transit leg at ONE representative departure (`valhalla._depart`,
+weekday 10:00), so after a **feasible** `transit`/`mixed` solve `main._solve` re-queries each
+transit leg at its *actual* planned departure clock time (same service date) and attaches the
+drift as `out["retiming"]` — per stop `arrival_retimed_hhmm`/`delta_min` + `closes`/`pin`
+violations, per day the retimed return + day-end overrun (phase 1). Arrivals only ever shift
+later (`max` with planned — pins/window-openings hold), the HYL-72 buffers absorb drift
+before it shows, and a failed re-query silently keeps the matrix value. Under per-day modes
+only transit/mixed days are re-timed (`day_modes` param). Live solve responses only —
+deliberately NOT merged into `_trip_out` (stale drift misleads); it reappears on reoptimize.
+The engine seam is `leg_seconds(a, b, depart_min)` (main builds it from
+`engine.transit_route_seconds` + `engine.depart_date`); OSRM is gated off (no transit).
+
+**Phase 2 (the re-solve loop in `main._solve`)**: when retiming shows violations or drift ≥
+`RETIME_DELTA_OK_MIN` (env, default 5), `retime.apply_retimed_arcs` writes the chosen legs'
+retimed minutes back over their matrix arcs (max rule — arcs never get faster, so values are
+monotone and can't oscillate; a re-timed mixed arc reaching the foot time is clamped and its
+mode flipped to foot) and the solve+retime repeats, up to `RETIME_MAX_RESOLVES` extra passes
+(env, default 2; 0 disables the loop). Best solution wins (fewest violations, then least
+drift) with solve 1 seeding it, so responses are never worse than the phase-1 report; fixed
+point / infeasible re-solve / all-flipped-to-foot end the loop early. Raw+mode matrices are
+copied before the first write (zero-buffer `inflate_travel` returns the raw object itself —
+aliasing). Only *chosen* arcs are re-priced; unchosen arcs keep the representative estimate
+(deliberate: ~stops+days `/route` calls per iteration instead of K×N² bucket matrices).
+`retiming.iterations` = solves performed.
 
 ### Multi-city + regional engines
 POIs/trips are scoped by `city_slug` in Postgres (composite PK `(city_slug, id)`), so
@@ -208,7 +252,11 @@ day's end, reachable via `/plan-route`/MCP) still render every node, not just a 
 
 ## Config (env; `.env` is gitignored and auto-sourced by the serve scripts)
 - `DATABASE_URL` — Postgres DSN (default `…@localhost:5432/tripplanner`).
-- `ROUTING_ENGINE` (valhalla|osrm), `ROUTE_PROFILE` (default mode, foot).
+- `ROUTING_ENGINE` (valhalla|osrm), `ROUTE_PROFILE` (default mode, foot; profiles:
+  foot | car | bicycle | transit | mixed — mixed = per-leg walk-vs-transit, HYL-74;
+  requests may also send per-day `day_modes`).
+- `RETIME_MAX_RESOLVES`, `RETIME_DELTA_OK_MIN` — the HYL-73 phase-2 time-aware re-solve
+  loop (extra solves cap, tolerated drift minutes; 0 resolves disables the loop).
 - `VALHALLA_URL`, `VALHALLA_REGION_HOST`/`VALHALLA_REGION_URL_TEMPLATE`,
   `VALHALLA_SNAP_RADIUS`, `VALHALLA_DEPART` (transit departure).
 - `LLM_PROVIDER` (openai|anthropic), `LLM_MODEL`, `LLM_API_KEY`, `LLM_BASE_URL` — one
