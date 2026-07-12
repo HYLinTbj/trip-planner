@@ -308,3 +308,28 @@ def test_apply_maps_city_qualified_ids():
     rt = [_rt_day(90, 90, leg_back=90)]
     node_of = {"denver:a": 2, "denver:b": 3}
     assert apply_retimed_arcs(raw, rt, [day], node_of, _ANCHORS) == 3
+
+
+# --- review follow-ups: honest violation labels --------------------------------
+
+def test_hourless_poi_past_day_end_labeled_day_end():
+    # No opening hours -> the binding bound is the day's end, not a closing time.
+    win = [(540, 780)]                    # day ends 13:00 -> b (dwell 30) must arrive by 12:30;
+    res = retime_plan([_two_stop_day()], win, _pois("a", "b"),   # retimed arrival is 13:00
+                      leg_seconds=const_minutes(90))
+    assert res["days"][0]["stops"][1]["violation"] == "day_end"
+
+
+def test_hours_open_past_day_end_labeled_day_end():
+    # POI open until 18:00 but the day ends 13:00 -> the day end binds, not the hours.
+    pois = _pois("a", "b", b={"default": {"open": "09:00", "close": "18:00"}})
+    res = retime_plan([_two_stop_day()], [(540, 780)], pois,
+                      leg_seconds=const_minutes(90))
+    assert res["days"][0]["stops"][1]["violation"] == "day_end"
+
+
+def test_hours_binding_still_labeled_closes():
+    # b closes 12:30 with the day running to 19:00 -> the hours bind -> "closes".
+    pois = _pois("a", "b", b={"default": {"open": "09:00", "close": "12:30"}})
+    res = retime_plan([_two_stop_day()], WIN, pois, leg_seconds=const_minutes(90))
+    assert res["days"][0]["stops"][1]["violation"] == "closes"

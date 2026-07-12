@@ -342,13 +342,22 @@ def test_route_geometry_endpoint_leg_modes_validation(monkeypatch):
     assert e3.value.status_code == 422
 
 
-def test_route_geometry_endpoint_accepts_single_mode_day_legs(monkeypatch):
-    # HYL-74 tier 2: a car/bicycle day sends a uniform leg_modes list — accepted and
-    # routed per leg like any other.
+def test_route_geometry_endpoint_uniform_day_short_circuits_to_one_chain_call(monkeypatch):
+    # HYL-74 tier 2: a uniform-mode day (per-day modes send leg_modes for every day)
+    # keeps the single whole-chain /route call and the old single-path shape — one
+    # engine call instead of one per leg.
     monkeypatch.setattr(main, "_engine_url", lambda city, db: "http://city-engine")
+    calls = []
+
+    def fake_chain(coords, profile, url):
+        calls.append((len(coords), profile))
+        return [(9.0, 9.0)]
+
+    monkeypatch.setattr(main, "engine_route_geometry", fake_chain)
     monkeypatch.setattr(main, "engine_route_geometry_segments",
-                        lambda coords, modes, url: [{"mode": m, "path": [(0.0, 0.0)]} for m in modes])
+                        lambda *a: (_ for _ in ()).throw(AssertionError("per-leg path not needed")))
     req = main.RouteGeometryRequest(mode="base", days=[[(0, 0), (1, 1), (2, 2)]],
                                     leg_modes=[["car", "car"]])
     out = main.route_geometry(req, db=None)
-    assert [s["mode"] for s in out["days"][0]["segments"]] == ["car", "car"]
+    assert out["days"][0] == [(9.0, 9.0)]          # old single-path shape
+    assert calls == [(3, "car")]                   # ONE whole-chain call, day's own mode

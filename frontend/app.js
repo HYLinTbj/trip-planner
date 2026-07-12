@@ -410,7 +410,8 @@ function render(p) {
   const buf = p.total_buffer_min > 0 ? ` (+${p.total_buffer_min}m buffer)` : "";   // HYL-92: cushion kept distinct
   const risk = p.retiming && p.retiming.violations > 0
     ? ` · ⚠ ${p.retiming.violations} transit timing risk${p.retiming.violations > 1 ? "s" : ""}` : "";
-  setStatus(`${stops} stops · ${p.total_travel_min}m ${modeWords(p.profile).gerund}${buf}${risk} · ${p.dropped.length} dropped`);
+  const warn = p.warnings && p.warnings.length ? ` · ⚠ ${p.warnings.join(" · ")}` : "";
+  setStatus(`${stops} stops · ${p.total_travel_min}m ${modeWords(p.profile).gerund}${buf}${risk}${warn} · ${p.dropped.length} dropped`);
   touched.clear();
   updatePending();
   drawPool();
@@ -492,9 +493,14 @@ const modeWords = (profile) => MODE_WORDS[profile] || { verb: "travel", gerund: 
 
 // HYL-73: the re-timed arrival chip — shown only when the honest transit time drifts
 // from the planned one, with a warning when the drift breaks a window/pin/day end.
+const VIOLATION_WORDS = {
+  pin: "misses the pinned time",
+  closes: "arrives after closing",
+  day_end: "won't fit before the day ends",
+};
 function retimeTag(rs) {
   if (!rs) return "";
-  const warn = rs.violation ? ` <span class="warn" title="${rs.violation === "pin" ? "misses the pinned time" : "arrives after closing"}">⚠</span>` : "";
+  const warn = rs.violation ? ` <span class="warn" title="${VIOLATION_WORDS[rs.violation] || "breaks the schedule"}">⚠</span>` : "";
   if (rs.delta_min >= 1) return ` <span class="retime" title="with real transit times">→ ${rs.arrival_retimed_hhmm}</span>${warn}`;
   return warn;
 }

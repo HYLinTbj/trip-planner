@@ -95,10 +95,13 @@ def retime_plan(
             arr = max(s["arrival"], leave + leg)
 
             poi = pois_by_id.get(s["poi_id"])
-            close = _window(poi, day_start, day_end)[1] if poi else day_end - s["dwell"]
+            day_close = day_end - s["dwell"]
+            close = _window(poi, day_start, day_end)[1] if poi else day_close
             violation = None
             if arr > close:
-                violation = "closes"
+                # "closes" only when the POI's own hours are the binding bound; an
+                # hour-less POI (or one open past the day) really breaks the DAY end.
+                violation = "closes" if close < day_close else "day_end"
             elif s["poi_id"] in pins and arr > pins[s["poi_id"]]:
                 violation = "pin"
             if violation:

@@ -426,3 +426,36 @@ def test_loop_copies_raw_matrix_before_writing(monkeypatch):
     # apply_retimed_arcs a COPY, never the object the cache/engine returned.
     res, c = _loop_harness(monkeypatch, [_rt(1, 30), _rt(0, 0)])
     assert c["raw_seen"] and all(r is not c["fake_matrix"] for r in c["raw_seen"])
+
+
+# --- review follow-ups: past-midnight retiming guard + mixed honesty -----------
+
+def test_retime_depart_iso_skips_past_midnight(monkeypatch):
+    monkeypatch.setattr(main, "engine_depart_date", lambda: "2026-07-13")
+    assert main._retime_depart_iso(600) == "2026-07-13T10:00"
+    assert main._retime_depart_iso(1439) == "2026-07-13T23:59"
+    # a leave time drifted past midnight must NOT wrap to the same date's morning
+    assert main._retime_depart_iso(1440) is None
+    assert main._retime_depart_iso(1500) is None
+    assert main._retime_depart_iso(-1) is None
+
+
+def _mixed_harness(monkeypatch, mode_matrix_value):
+    monkeypatch.setattr(main.places, "region_for_points", lambda pts: "west")
+    monkeypatch.setattr(main, "get_mixed_matrix_min",
+                        lambda coords, **kw: (matrix_from_positions([0, 10, 3, 7], gap=10),
+                                              _uniform_modes(4, mode_matrix_value)))
+    monkeypatch.setattr(main, "retime_plan", lambda *a, **k: None)
+    pois = [make_poi("p1", lat=3, lon=0), make_poi("p2", lat=7, lon=0)]
+    anchors = [((0, 0, "A"), (10, 0, "B"))]
+    return main._run_route(pois, anchors, "09:00", "19:00", 5, 1, "mixed", [])
+
+
+def test_mixed_with_no_transit_arcs_carries_a_warning(monkeypatch):
+    res = _mixed_harness(monkeypatch, "foot")     # min-matrix == foot matrix everywhere
+    assert res["warnings"] and "walking" in res["warnings"][0]
+
+
+def test_mixed_with_transit_arcs_has_no_warning(monkeypatch):
+    res = _mixed_harness(monkeypatch, "transit")
+    assert "warnings" not in res

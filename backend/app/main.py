@@ -199,6 +199,17 @@ def _day_windows_min(day_windows, start: str, end: str, num_days: int) -> list[t
 PROFILES = {"foot", "car", "bicycle", "transit", "mixed"}
 
 
+def _retime_depart_iso(depart_min: int) -> str | None:
+    """ISO departure for a re-timed leg, on the representative service date. None once
+    the leave time has drifted past midnight — wrapping (% 1440) would query the SAME
+    date's morning (the previous night's schedule), returning an unrealistically fast
+    leg; the honest move is to keep the matrix value (the day is already blown, and the
+    day-end violation flags it)."""
+    if not 0 <= depart_min < 1440:
+        return None
+    return f"{engine_depart_date()}T{min_to_hhmm(depart_min)}"
+
+
 def _day_modes(day_modes: list[str] | None, num_days: int) -> list[str] | None:
     """Validated per-day travel modes (HYL-74 tier 2), or None when the trip-wide
     profile applies to every day (empty/None input — fully backward compatible).
@@ -276,6 +287,13 @@ def _solve(pois, anchors, day_windows, balance, time_limit, profile, base_url, l
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"Routing engine unreachable: {exc}") from exc
 
+    # API honesty: in a city with no usable transit the mixed min-matrix IS the foot
+    # matrix, and a "mixed" plan is silently pure walking. The frontend gates the option
+    # per city, but API/MCP callers deserve a signal (never let an approximation
+    # masquerade). Not a 422 — the plan is still valid, just not what the name implies.
+    mixed_all_foot = "mixed" in mats and not any(
+        c == "transit" for row in mats["mixed"]["mode"] for c in row)
+
     def solve() -> dict:
         if day_modes:
             day_matrices = [{"matrix_min": mats[m]["inflated"], "raw_matrix_min": mats[m]["raw"],
@@ -328,6 +346,9 @@ def _solve(pois, anchors, day_windows, balance, time_limit, profile, base_url, l
         }
         if base is not None:                  # base trips still expose a single "base"
             out["base"] = {"lat": base[0], "lon": base[1]}
+        if mixed_all_foot:
+            out["warnings"] = ["No usable transit found here — every mixed leg falls "
+                               "back to walking."]
         return out
 
     out = shape(solve())
@@ -342,7 +363,9 @@ def _solve(pois, anchors, day_windows, balance, time_limit, profile, base_url, l
         return out
 
     def leg_seconds(a, b, depart_min):
-        depart = f"{engine_depart_date()}T{min_to_hhmm(depart_min % 1440)}"
+        depart = _retime_depart_iso(depart_min)
+        if depart is None:
+            return None
         return engine_transit_route_seconds(a, b, base_url, depart)
 
     pins = {lk.poi_id: hhmm_to_min(lk.time) for lk in locks
@@ -602,6 +625,11 @@ def route_geometry(req: RouteGeometryRequest, db: Session = Depends(get_session)
             return None
         modes = req.leg_modes[i] if req.leg_modes else None
         if modes:
+            # A uniform-mode day (per-day modes send leg_modes for every day) keeps the
+            # single whole-chain call — 1 /route instead of one per leg. The old
+            # single-path shape comes back; the client renders both.
+            if len(set(modes)) == 1:
+                return engine_route_geometry(day, modes[0], url)
             segs = engine_route_geometry_segments(day, modes, url)
             return {"segments": segs} if segs else None
         return engine_route_geometry(day, req.profile, url)
