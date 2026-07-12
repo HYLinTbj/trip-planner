@@ -34,6 +34,7 @@ let waypoints = [];        // [{name, lat, lon}] ordered; day i = waypoints[i] -
 let poolCities = new Set(); // HYL-79: city slugs whose libraries feed the route candidate pool
 const poolCache = {};      // slug -> [pois] cache for non-current pool cities (current city = allPois)
 let dayWindows = [];       // HYL-69: [{start,end}] per day, used when "customize each day" is on
+let dayModes = [];         // HYL-74: one profile per day, used when "customize each day's travel mode" is on
 let showRoutes = false;    // HYL-70: draw actual road geometry instead of straight connectors
 let lastGeometry = null;   // per-day decoded [lat,lon] road paths for lastPlan (null = not fetched)
 let geometryPending = false; // guard so overlapping /route-geometry fetches don't pile up
@@ -177,6 +178,53 @@ $("perday").addEventListener("change", () => {
 });
 $("days").addEventListener("input", refreshDayWindows);
 
+// ===== Per-day travel modes (HYL-74 tier 2): one profile per day ==========================
+const perModeOn = () => $("permode") && $("permode").checked;
+const DAY_MODE_OPTIONS = ["foot", "car", "transit", "mixed"];
+const DAY_MODE_LABELS = { foot: "walking", car: "driving", transit: "transit", mixed: "walk + transit" };
+
+function syncDayModes() {
+  const n = dayCount();
+  if (dayModes.length > n) dayModes.length = n;
+  while (dayModes.length < n) dayModes.push(val("profile"));
+}
+
+function renderDayModes() {
+  const ol = $("day-modes");
+  if (!ol) return;
+  const c = cityMap[currentCity];
+  const noTransit = c && !c.has_transit;
+  ol.innerHTML = dayModes.map((m, i) => `
+    <li class="dw">
+      <span class="dw-day">Day ${i + 1}</span>
+      <select class="dm" data-i="${i}">${DAY_MODE_OPTIONS.map((o) =>
+        `<option value="${o}" ${o === m ? "selected" : ""} ${noTransit && (o === "transit" || o === "mixed") ? "disabled" : ""}>${DAY_MODE_LABELS[o]}</option>`).join("")}
+      </select>
+    </li>`).join("");
+  ol.querySelectorAll(".dm").forEach((el) =>
+    el.addEventListener("change", () => { dayModes[+el.dataset.i] = el.value; }));
+}
+
+function refreshDayModes() {
+  if (!perModeOn()) return;
+  syncDayModes();
+  renderDayModes();
+}
+
+// The day_modes payload for a solve/save: null when off (values are select-constrained).
+function dayModesPayload() {
+  if (!perModeOn()) return null;
+  syncDayModes();
+  return [...dayModes];
+}
+
+$("permode").addEventListener("change", () => {
+  const on = $("permode").checked;
+  $("permode-panel").hidden = !on;
+  if (on) { syncDayModes(); renderDayModes(); }
+});
+$("days").addEventListener("input", refreshDayModes);
+
 $("buffers-on").addEventListener("change", () => {
   $("buffers-panel").hidden = !$("buffers-on").checked;
 });
@@ -193,10 +241,12 @@ function buffersPayload() {
 
 function planRequest(useLocks) {
   const dw = dayWindowsPayload();
+  const dm = dayModesPayload();
   const common = {
     start: val("start"), end: val("end"), balance: +val("balance"),
     profile: val("profile"), time_limit: 1, locks: useLocks ? Object.values(locks) : [],
     ...(dw ? { day_windows: dw } : {}),
+    ...(dm ? { day_modes: dm } : {}),
     ...buffersPayload(),
   };
   if (routeMode) {
@@ -379,13 +429,21 @@ async function ensureGeometry() {
     const end = plan.base ? [plan.base.lat, plan.base.lon] : [day.end.lat, day.end.lon];
     return [start, ...day.stops.map((s) => [s.lat, s.lon]), end];
   });
-  // HYL-74 mixed: ask for per-leg segments, each routed with its leg's real mode. Only
-  // when every leg's mode is known (stops carry mode_in, days carry return_mode) — a
-  // plan from an older snapshot without them just keeps the single-path shape.
+  // HYL-74: ask for per-leg segments, each routed with its leg's real mode — for mixed
+  // plans (per-leg foot/transit split) and for per-day-mode plans (uniform modes per
+  // day). A day whose leg modes aren't fully known (older snapshot without mode_in /
+  // return_mode) sends null and keeps the single-path shape server-side.
   let legModes;
-  if (plan.profile === "mixed" &&
-      plan.days.every((d) => d.return_mode && d.stops.every((s) => s.mode_in)))
-    legModes = plan.days.map((d) => [...d.stops.map((s) => s.mode_in), d.return_mode]);
+  const perDay = plan.days.some((d) => d.mode);
+  if (perDay || plan.profile === "mixed") {
+    legModes = plan.days.map((d) => {
+      const m = d.mode || plan.profile;
+      if (m !== "mixed") return Array(d.stops.length + 1).fill(m);
+      return (d.return_mode && d.stops.every((s) => s.mode_in))
+        ? [...d.stops.map((s) => s.mode_in), d.return_mode] : null;
+    });
+    if (legModes.every((lm) => lm === null)) legModes = undefined;
+  }
   geometryPending = true;
   try {
     const res = await fetch("/route-geometry", {
@@ -444,16 +502,17 @@ function retimeTag(rs) {
 function renderTimeline(p) {
   const days = p.days.length;
   const routed = !p.base;   // route mode: per-day start/end anchors
-  const mw = modeWords(p.profile);   // label legs/durations by the mode the plan was solved with
   const inDays = new Set(p.days.flatMap((d) => d.stops.map((s) => s.poi_id)));
   let h = "";
 
   p.days.forEach((day, di) => {
     const color = COLORS[di % COLORS.length];
+    const mw = modeWords(day.mode || p.profile);   // HYL-74 tier 2: label by this day's own mode
     const rt = p.retiming && p.retiming.days && p.retiming.days[di];   // HYL-73: live solves only
     const from = routed ? esc(day.start.name || "start") : "base";
     const to = routed ? esc(day.end.name || "end") : "base";
-    const head = routed ? `Day ${di + 1} <span class="muted">· ${from} → ${to}</span>` : `Day ${di + 1}`;
+    const modeChip = day.mode ? ` <span class="muted">· by ${DAY_MODE_LABELS[day.mode] || esc(day.mode)}</span>` : "";
+    const head = (routed ? `Day ${di + 1} <span class="muted">· ${from} → ${to}</span>` : `Day ${di + 1}`) + modeChip;
     h += `<div class="day"><h3><span class="dot" style="background:${color}"></span>${head}</h3>`;
     if (!day.stops.length) {
       h += routed
@@ -772,6 +831,10 @@ function applyCity(slug) {
     opt.textContent = label;
     if (!c.has_transit && val("profile") === value) $("profile").value = "foot";
   });
+  // HYL-74 tier 2: the per-day mode editor gates the same picks per city.
+  if (!c.has_transit)
+    dayModes = dayModes.map((m) => (m === "transit" || m === "mixed") ? "foot" : m);
+  if (perModeOn()) renderDayModes();
   const rm = $("city-remove");
   if (rm) rm.hidden = !c.user_created;          // ✕ only for the user's own places
 }
@@ -906,6 +969,7 @@ function renderWaypoints() {
     </li>`).join("");
   $("days").value = Math.max(1, waypoints.length - 1);   // keep the derived day count in sync
   refreshDayWindows();                                   // HYL-69: re-seed per-day rows to match
+  refreshDayModes();                                     // HYL-74: same for per-day modes
 }
 window.wpMove = (i, d) => {
   const j = i + d;
@@ -999,6 +1063,8 @@ function tripBody(title) {
   }
   const dw = dayWindowsPayload();
   if (dw) body.day_windows = dw;   // HYL-69: persist per-day hours when customizing
+  const dm = dayModesPayload();
+  if (dm) body.day_modes = dm;     // HYL-74: persist per-day travel modes
   Object.assign(body, buffersPayload());   // HYL-72: persist contingency buffers
   return body;
 }
@@ -1068,6 +1134,13 @@ window.loadTrip = async (id) => {
   $("perday").checked = customized;
   $("perday-panel").hidden = !customized;
   if (customized) renderDayWindows();
+  // HYL-74: restore per-day modes; reveal only when any day differs from the trip profile.
+  const modes = (t.days || []).map((d) => d.mode);
+  const modesOn = modes.length > 0 && modes.every(Boolean) && modes.some((m) => m !== t.profile);
+  dayModes = modesOn ? [...modes] : [];
+  $("permode").checked = modesOn;
+  $("permode-panel").hidden = !modesOn;
+  if (modesOn) renderDayModes();
   // HYL-72: restore contingency buffers; reveal the editor only when any are set.
   $("buf-travel-pct").value = t.travel_buffer_pct || 0;
   $("buf-travel-min").value = t.travel_buffer_min || 0;

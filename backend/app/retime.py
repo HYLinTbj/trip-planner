@@ -30,6 +30,7 @@ def retime_plan(
     *,
     stop_buffer_min: int = 0,
     leg_seconds=None,
+    day_modes: list[str] | None = None,
 ) -> dict | None:
     """Re-time the transit legs of main._solve's shaped `days` at their planned
     departure times. Returns the retimed view, or None when the plan has no transit
@@ -48,6 +49,11 @@ def retime_plan(
       so each leg's true leave time is the retimed departure + stop_buffer_min.
     pins: poi_id -> pinned arrival (minutes); a pinned stop pushed past its pin is
       flagged even if its opening-hours window still holds.
+    day_modes: per-day travel modes (HYL-74 tier 2). A day whose mode isn't transit or
+      mixed is passed through untouched — zero engine calls, zero deltas (its stops carry
+      no mode_in, which would otherwise default to transit) — while keeping the output
+      days aligned 1:1 with the input. None = every day follows the trip profile's gate
+      (the caller only invokes retiming for transit/mixed trips).
     """
     pins = pins or {}
     legs_retimed = 0
@@ -65,8 +71,11 @@ def retime_plan(
                 return round(secs / 60)
         return planned_min
 
-    for d, (day_start, day_end) in zip(days, day_windows):
+    for di, (d, (day_start, day_end)) in enumerate(zip(days, day_windows)):
         stops = d["stops"]
+        # HYL-74 tier 2: a car/foot/bicycle day has nothing time-dependent — pass it
+        # through with zero drift so retiming.days stays index-aligned with the plan.
+        day_transit = day_modes is None or day_modes[di] in ("transit", "mixed")
         out_stops = []
         prev_dep = None          # retimed departure of the previous stop (minutes)
         prev_pt = (d["start"]["lat"], d["start"]["lon"])
@@ -81,8 +90,8 @@ def retime_plan(
                 leave = s["arrival"] - s["travel_in"] - s.get("buffer_in", 0)
             else:
                 leave = prev_dep + stop_buffer_min
-            leg = retimed_leg(prev_pt, (s["lat"], s["lon"]), leave,
-                              s["travel_in"], s.get("mode_in", "transit") == "transit")
+            leg = retimed_leg(prev_pt, (s["lat"], s["lon"]), leave, s["travel_in"],
+                              day_transit and s.get("mode_in", "transit") == "transit")
             arr = max(s["arrival"], leave + leg)
 
             poi = pois_by_id.get(s["poi_id"])
@@ -111,13 +120,17 @@ def retime_plan(
         # start->end leg with no user-facing arrival to shift — skip it.
         planned_return = hhmm_to_min(d["return_hhmm"])
         ret, ret_delta = planned_return, 0
+        day_out = {}
         if stops:
             leg_back = d["travel_min"] - sum(s["travel_in"] for s in stops)
             leave = prev_dep + stop_buffer_min
-            leg = retimed_leg(prev_pt, (d["end"]["lat"], d["end"]["lon"]), leave,
-                              leg_back, d.get("return_mode", "transit") == "transit")
+            leg = retimed_leg(prev_pt, (d["end"]["lat"], d["end"]["lon"]), leave, leg_back,
+                              day_transit and d.get("return_mode", "transit") == "transit")
             ret = max(planned_return, leave + leg)
             ret_delta = ret - planned_return
+            # The retimed return-leg minutes themselves — the drift-feedback loop
+            # (HYL-73 phase 2) writes them back into the matrix.
+            day_out["return_travel_min_retimed"] = leg
             if ret > day_end:
                 violations += 1
                 day_violation = True
@@ -127,6 +140,7 @@ def retime_plan(
             "return_retimed_hhmm": min_to_hhmm(ret),
             "return_delta_min": ret_delta,
             "violation": day_violation,
+            **day_out,
         })
 
     if legs_retimed == 0:

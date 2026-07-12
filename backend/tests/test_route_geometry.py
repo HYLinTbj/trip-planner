@@ -335,8 +335,20 @@ def test_route_geometry_endpoint_leg_modes_validation(monkeypatch):
         main.route_geometry(main.RouteGeometryRequest(
             mode="base", days=[[(0, 0), (1, 1), (2, 2)]], leg_modes=[["foot"]]), db=None)
     assert e2.value.status_code == 422
-    # unknown mode value
+    # unknown mode value ("mixed" is a day-level profile — its legs are foot/transit)
     with pytest.raises(main.HTTPException) as e3:
         main.route_geometry(main.RouteGeometryRequest(
-            mode="base", days=[[(0, 0), (1, 1)]], leg_modes=[["car"]]), db=None)
+            mode="base", days=[[(0, 0), (1, 1)]], leg_modes=[["mixed"]]), db=None)
     assert e3.value.status_code == 422
+
+
+def test_route_geometry_endpoint_accepts_single_mode_day_legs(monkeypatch):
+    # HYL-74 tier 2: a car/bicycle day sends a uniform leg_modes list — accepted and
+    # routed per leg like any other.
+    monkeypatch.setattr(main, "_engine_url", lambda city, db: "http://city-engine")
+    monkeypatch.setattr(main, "engine_route_geometry_segments",
+                        lambda coords, modes, url: [{"mode": m, "path": [(0.0, 0.0)]} for m in modes])
+    req = main.RouteGeometryRequest(mode="base", days=[[(0, 0), (1, 1), (2, 2)]],
+                                    leg_modes=[["car", "car"]])
+    out = main.route_geometry(req, db=None)
+    assert [s["mode"] for s in out["days"][0]["segments"]] == ["car", "car"]

@@ -59,7 +59,7 @@ def _infeasible(reason: str, auto_dropped: list[str]) -> dict:
 
 def plan_trip(
     pois: list[POI],
-    matrix_min: list[list[int]],
+    matrix_min: list[list[int]] | None,
     day_anchors: list[tuple[int, int]],
     day_windows: list[tuple[int, int]],
     time_limit_s: int = 5,
@@ -68,6 +68,7 @@ def plan_trip(
     stop_buffer_min: int = 0,
     raw_matrix_min: list[list[int]] | None = None,
     mode_matrix: list[list[str]] | None = None,
+    day_matrices: list[dict] | None = None,
 ) -> dict:
     """Solve an itinerary over per-day (start, end) anchors with per-day time windows.
 
@@ -93,11 +94,20 @@ def plan_trip(
       travel mode ("foot" | "transit") of each arc. When given, every stop gains a
       `mode_in` and every day a `return_mode`; when None the response shape is
       unchanged (single-mode profiles).
+    day_matrices: HYL-74 tier 2 (per-day travel modes) — one
+      {"matrix_min", "raw_matrix_min", "mode_matrix"} per day, aligned 1:1 with
+      day_anchors, overriding the three scalar matrix args (matrix_min may then be
+      None). Days sharing a mode should share the *same* matrix objects — matrices
+      are subset and their callbacks registered once per distinct object. Each day
+      (vehicle) then travels on its own matrix; stops carry `mode_in` (and days
+      `return_mode`) only where that day's mode_matrix is non-None (mixed days).
     """
     locks = locks or []
     if not day_anchors:
         return _infeasible("A trip needs at least one day.", [])
     num_days = len(day_anchors)
+    if day_matrices is not None and len(day_matrices) != num_days:
+        raise ValueError("day_matrices must align 1:1 with day_anchors")
     n_anchor = 1 + max(max(s, e) for s, e in day_anchors)   # anchors occupy 0..n_anchor-1
     min_start = min(ds for ds, _ in day_windows)
     max_end = max(de for _, de in day_windows)
@@ -170,17 +180,36 @@ def plan_trip(
             auto_dropped,
         )
 
-    # Subset the matrix to [all anchor nodes] + [active POI nodes]; in the local matrix M
-    # anchors keep indices 0..n_anchor-1 and active POIs follow at n_anchor.. .
+    # Subset the matrices to [all anchor nodes] + [active POI nodes]; in the local views
+    # anchors keep indices 0..n_anchor-1 and active POIs follow at n_anchor.. . A single-
+    # matrix solve is the special case where every day shares one (inflated, raw, mode)
+    # entry; per-day modes (HYL-74 tier 2) hand one entry per day, deduped by identity so
+    # a matrix shared across days is subset (and its callbacks registered) exactly once.
     orig = {id(p): k for k, p in enumerate(pois)}
     idxs = list(range(n_anchor)) + [n_anchor + orig[id(p)] for p in active]
-    M = [[matrix_min[i][j] for j in idxs] for i in idxs]
-    # The raw (un-padded) matrix in the same layout, for honest travel reporting (HYL-92).
-    raw = raw_matrix_min if raw_matrix_min is not None else matrix_min
-    M_raw = [[raw[i][j] for j in idxs] for i in idxs]
-    # The per-arc travel mode in the same layout (HYL-74 mixed profile), if any.
-    Mode = ([[mode_matrix[i][j] for j in idxs] for i in idxs]
-            if mode_matrix is not None else None)
+    per_day = day_matrices or [
+        {"matrix_min": matrix_min, "raw_matrix_min": raw_matrix_min, "mode_matrix": mode_matrix}
+    ] * num_days
+    def entry_key(dm: dict) -> tuple:
+        """Identity of the (inflated, raw, mode) triple — two days share a view (and
+        later a callback pair) only when ALL THREE matrices are the same objects."""
+        return (id(dm["matrix_min"]), id(dm.get("raw_matrix_min")), id(dm.get("mode_matrix")))
+
+    views: dict[tuple, tuple] = {}        # entry_key -> (M, M_raw, Mode) subset views
+    for dm in per_day:
+        key = entry_key(dm)
+        if key in views:
+            continue
+        mm = dm["matrix_min"]
+        raw_src = dm.get("raw_matrix_min")
+        raw_full = raw_src if raw_src is not None else mm   # HYL-92: default = no buffer
+        mode_src = dm.get("mode_matrix")
+        views[key] = (
+            [[mm[i][j] for j in idxs] for i in idxs],
+            [[raw_full[i][j] for j in idxs] for i in idxs],
+            [[mode_src[i][j] for j in idxs] for i in idxs] if mode_src is not None else None,
+        )
+    day_views = [views[entry_key(dm)] for dm in per_day]
     n = len(active)
 
     # POI cumul domain: the union window across the whole horizon. Each day's tighter
@@ -193,27 +222,38 @@ def plan_trip(
     routing = pywrapcp.RoutingModel(manager)
     solver = routing.solver()
 
-    def travel(from_i, to_i):
-        return M[manager.IndexToNode(from_i)][manager.IndexToNode(to_i)]
-
-    travel_cb = routing.RegisterTransitCallback(travel)
-    routing.SetArcCostEvaluatorOfAllVehicles(travel_cb)  # objective: minimize travel
-
     def dwell(node):
         return 0 if node < n_anchor else active[node - n_anchor].dwell_min
 
-    def time_cb(from_i, to_i):
-        # HYL-72: a per-stop contingency pad reserves real schedule time after each visit
-        # (pushing the next arrival) WITHOUT shrinking opening-hours windows or the reported
-        # visit duration — so it's distinct from bumping dwell. Anchors get no pad.
-        f = manager.IndexToNode(from_i)
-        pad = stop_buffer_min if f >= n_anchor else 0
-        return dwell(f) + pad + M[f][manager.IndexToNode(to_i)]
+    # One travel/time callback pair per distinct matrix, bound per vehicle so each day
+    # travels on its own mode's matrix (a single-matrix solve registers exactly one pair).
+    # Factories, not loop closures — a bare `def` in the loop would capture the variable.
+    def make_travel(Mv):
+        def travel(from_i, to_i):
+            return Mv[manager.IndexToNode(from_i)][manager.IndexToNode(to_i)]
+        return travel
 
-    time_idx = routing.RegisterTransitCallback(time_cb)
+    def make_time(Mv):
+        def time_cb(from_i, to_i):
+            # HYL-72: a per-stop contingency pad reserves real schedule time after each visit
+            # (pushing the next arrival) WITHOUT shrinking opening-hours windows or the reported
+            # visit duration — so it's distinct from bumping dwell. Anchors get no pad.
+            f = manager.IndexToNode(from_i)
+            pad = stop_buffer_min if f >= n_anchor else 0
+            return dwell(f) + pad + Mv[f][manager.IndexToNode(to_i)]
+        return time_cb
+
+    cb_of = {key: (routing.RegisterTransitCallback(make_travel(Mv)),
+                   routing.RegisterTransitCallback(make_time(Mv)))
+             for key, (Mv, _, _) in views.items()}
+    time_idxs = []
+    for v, dm in enumerate(per_day):
+        travel_idx, time_idx = cb_of[entry_key(dm)]
+        routing.SetArcCostEvaluatorOfVehicle(travel_idx, v)   # objective: minimize travel
+        time_idxs.append(time_idx)
     # Horizon spans the widest day; each day's own open/close is set on its start/end
     # cumul below (the single dimension capacity can't express per-day closes).
-    routing.AddDimension(time_idx, max_end - min_start, max_end, False, "Time")
+    routing.AddDimensionWithVehicleTransits(time_idxs, max_end - min_start, max_end, False, "Time")
     time_dim = routing.GetDimensionOrDie("Time")
 
     if balance and num_days > 1:
@@ -266,6 +306,7 @@ def plan_trip(
     total_travel = 0
     total_buffer = 0
     for v in range(num_days):
+        M, M_raw, Mode = day_views[v]          # this day travels on its own matrices
         idx = routing.Start(v)
         stops = []
         prev_node = manager.IndexToNode(idx)   # the day's start anchor

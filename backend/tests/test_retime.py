@@ -171,3 +171,41 @@ def test_empty_day_passes_through():
     day = _day([], travel_min=30, return_hhmm="09:30")
     # a lone direct leg has no user-facing arrivals to shift -> nothing retimed
     assert retime_plan([day], WIN, {}, leg_seconds=const_minutes(99)) is None
+
+
+# --- HYL-74 tier 2: per-day mode gating ---------------------------------------
+
+def test_day_modes_gate_skips_non_transit_days():
+    # Two identical days; day 0 is by car (its stops carry no mode_in, which must NOT
+    # default to transit), day 1 by transit. Alignment with the plan's days must hold.
+    days = [_two_stop_day(), _two_stop_day()]
+    calls = []
+
+    def leg_seconds(a, b, depart):
+        calls.append(depart)
+        return 90 * 60.0
+
+    res = retime_plan(days, WIN * 2, _pois("a", "b"), leg_seconds=leg_seconds,
+                      day_modes=["car", "transit"])
+    assert len(calls) == 3                                  # only day 1's three legs
+    d0, d1 = res["days"]
+    assert [s["delta_min"] for s in d0["stops"]] == [0, 0]  # car day passes through
+    assert d0["return_delta_min"] == 0 and d0["violation"] is False
+    assert [s["delta_min"] for s in d1["stops"]] == [30, 60]
+
+
+def test_day_modes_all_non_transit_returns_none():
+    assert retime_plan([_two_stop_day()], WIN, _pois("a", "b"),
+                       leg_seconds=const_minutes(99), day_modes=["car"]) is None
+
+
+def test_return_travel_min_retimed_emitted():
+    res = retime_plan([_two_stop_day()], WIN, _pois("a", "b"),
+                      leg_seconds=const_minutes(90))
+    assert res["days"][0]["return_travel_min_retimed"] == 90
+    # an empty day carries no return leg figure
+    empty = _day([], travel_min=30, return_hhmm="09:30")
+    res2 = retime_plan([empty, _two_stop_day()], WIN * 2, _pois("a", "b"),
+                       leg_seconds=const_minutes(90))
+    assert "return_travel_min_retimed" not in res2["days"][0]
+    assert res2["days"][1]["return_travel_min_retimed"] == 90

@@ -212,7 +212,8 @@ def test_retiming_attached_for_transit_profile(monkeypatch):
     monkeypatch.setattr(main, "get_matrix_min", _line_matrix)
     captured = {}
 
-    def fake_retime(days, day_windows, by_id, pins, *, stop_buffer_min, leg_seconds):
+    def fake_retime(days, day_windows, by_id, pins, *, stop_buffer_min, leg_seconds,
+                    day_modes=None):
         captured["days"] = days
         captured["stop_buffer_min"] = stop_buffer_min
         return {"legs_retimed": 1, "violations": 0, "days": []}
@@ -251,3 +252,86 @@ def test_retiming_none_result_leaves_response_unchanged(monkeypatch):
     anchors = [((0, 0, "A"), (10, 0, "B"))]
     res = main._run_route(pois, anchors, "09:00", "19:00", 5, 1, "transit", [])
     assert "retiming" not in res
+
+
+# --- HYL-74 tier 2: per-day travel modes ---------------------------------------
+
+def test_day_modes_validator():
+    assert main._day_modes(None, 2) is None
+    assert main._day_modes([], 2) is None
+    assert main._day_modes(["car", "transit"], 2) == ["car", "transit"]
+    with pytest.raises(main.HTTPException) as e1:            # wrong count
+        main._day_modes(["car"], 2)
+    assert e1.value.status_code == 422
+    with pytest.raises(main.HTTPException) as e2:            # unknown profile
+        main._day_modes(["car", "plane"], 2)
+    assert e2.value.status_code == 422
+
+
+def test_day_modes_builds_one_matrix_per_distinct_mode(monkeypatch):
+    monkeypatch.setattr(main.places, "region_for_points", lambda pts: "west")
+    fetched = []
+
+    positions = [0, 10] * 3 + [3, 7]      # 3 days x 2 anchor nodes, then the two POIs
+
+    def fake_get(coords, profile=None, **kw):
+        fetched.append(profile)
+        return matrix_from_positions(positions, gap=10)
+
+    monkeypatch.setattr(main, "get_matrix_min", fake_get)
+    monkeypatch.setattr(main, "get_mixed_matrix_min",
+                        lambda coords, **kw: (matrix_from_positions(positions, gap=10),
+                                              _uniform_modes(len(positions), "transit")))
+    monkeypatch.setattr(main, "retime_plan", lambda *a, **k: None)
+
+    pois = [make_poi("p1", lat=3, lon=0), make_poi("p2", lat=7, lon=0)]
+    anchors = [((0, 0, "A"), (10, 0, "B"))] * 3
+    res = main._run_route(pois, anchors, "09:00", "19:00", 5, 1, "foot", [],
+                          day_modes=["car", "mixed", "car"])
+    assert fetched == ["car"]                    # one build per distinct single mode
+    assert res["feasible"] is True
+    assert [d["mode"] for d in res["days"]] == ["car", "mixed", "car"]
+    # only the mixed day carries per-leg mode keys
+    for d in res["days"]:
+        has_modes = all("mode_in" in s for s in d["stops"]) if d["stops"] else "return_mode" in d
+        assert has_modes == (d["mode"] == "mixed") or not d["stops"]
+
+
+def test_day_modes_none_keeps_scalar_shape(monkeypatch):
+    monkeypatch.setattr(main.places, "region_for_points", lambda pts: "west")
+    monkeypatch.setattr(main, "get_matrix_min", _line_matrix)
+    pois = [make_poi("p1", lat=3, lon=0)]
+    anchors = [((0, 0, "A"), (10, 0, "B"))]
+    res = main._run_route(pois, anchors, "09:00", "19:00", 5, 1, "car", [])
+    assert "mode" not in res["days"][0]
+
+
+def test_mixed_day_mode_rejected_under_osrm(monkeypatch):
+    monkeypatch.setattr(main.places, "region_for_points", lambda pts: "west")
+    monkeypatch.setattr(main, "ROUTING_ENGINE", "osrm")
+    pois = [make_poi("p1", lat=3, lon=0)]
+    anchors = [((0, 0, "A"), (10, 0, "B"))] * 2
+    with pytest.raises(main.HTTPException) as exc:
+        main._run_route(pois, anchors, "09:00", "19:00", 5, 1, "foot", [],
+                        day_modes=["foot", "mixed"])
+    assert exc.value.status_code == 422
+
+
+def test_retiming_gate_fires_when_any_day_is_transit(monkeypatch):
+    # profile is foot, but one day rides transit -> retiming runs and receives the modes
+    monkeypatch.setattr(main.places, "region_for_points", lambda pts: "west")
+    monkeypatch.setattr(main, "get_matrix_min",
+                        lambda coords, **kw: matrix_from_positions([0, 10, 0, 10, 3, 7], gap=10))
+    captured = {}
+
+    def fake_retime(days, day_windows, by_id, pins, *, stop_buffer_min, leg_seconds,
+                    day_modes=None):
+        captured["day_modes"] = day_modes
+        return None
+
+    monkeypatch.setattr(main, "retime_plan", fake_retime)
+    pois = [make_poi("p1", lat=3, lon=0), make_poi("p2", lat=7, lon=0)]
+    anchors = [((0, 0, "A"), (10, 0, "B"))] * 2
+    main._run_route(pois, anchors, "09:00", "19:00", 5, 1, "foot", [],
+                    day_modes=["foot", "transit"])
+    assert captured["day_modes"] == ["foot", "transit"]

@@ -452,3 +452,64 @@ def test_mode_matrix_subset_survives_excluded_poi():
     assert set(by_id) == {"a", "c"}
     assert by_id["c"]["mode_in"] == "transit"
     assert by_id["a"]["mode_in"] == "foot"
+
+
+# --- per-day travel modes (HYL-74 tier 2: day_matrices) ------------------------
+
+def test_day_matrices_each_day_travels_on_its_own_matrix():
+    # Two days from one base; the same physical layout priced differently per day:
+    # day 0's matrix is the 1-D line, day 1's costs double. Force one POI to each day
+    # and check each day's reported travel uses its own matrix.
+    pois = [make_poi(x, dwell_min=30) for x in ("a", "b")]
+    anchors, win, m_fast = base_line(2, [1, 2])
+    m_slow = [[v * 2 for v in row] for row in m_fast]
+    entry = lambda mm: {"matrix_min": mm, "raw_matrix_min": None, "mode_matrix": None}
+    res = plan_trip(pois, None, anchors, win, time_limit_s=1,
+                    locks=[Lock(type="day", poi_id="a", day=0),
+                           Lock(type="day", poi_id="b", day=1)],
+                    day_matrices=[entry(m_fast), entry(m_slow)])
+    assert res["feasible"] is True
+    d0, d1 = res["days"]
+    assert {s["poi_id"] for s in d0["stops"]} == {"a"}
+    assert {s["poi_id"] for s in d1["stops"]} == {"b"}
+    assert d0["travel_min"] == 20            # base->a->base on the fast matrix (10+10)
+    assert d1["travel_min"] == 80            # base->b->base on the doubled matrix (40+40)
+
+
+def test_day_matrices_mode_keys_only_on_mixed_days():
+    pois = [make_poi(x, dwell_min=30) for x in ("a", "b")]
+    anchors, win, m = base_line(2, [1, 2])
+    modes = _uniform_mode(len(m), "transit")
+    plain = {"matrix_min": m, "raw_matrix_min": None, "mode_matrix": None}
+    mixed = {"matrix_min": m, "raw_matrix_min": None, "mode_matrix": modes}
+    res = plan_trip(pois, None, anchors, win, time_limit_s=1,
+                    locks=[Lock(type="day", poi_id="a", day=0),
+                           Lock(type="day", poi_id="b", day=1)],
+                    day_matrices=[plain, mixed])
+    d0, d1 = res["days"]
+    assert "mode_in" not in d0["stops"][0] and "return_mode" not in d0
+    assert d1["stops"][0]["mode_in"] == "transit" and d1["return_mode"] == "transit"
+
+
+def test_day_matrices_scalar_equivalence():
+    # A day_matrices list sharing one entry must reproduce the scalar call exactly
+    # (guards the AddDimension -> AddDimensionWithVehicleTransits swap).
+    pois = [make_poi(x, dwell_min=45) for x in ("a", "b", "c")]
+    anchors, win, m = base_line(2, [1, 3, 5])
+    scalar = plan_trip(pois, m, anchors, win, time_limit_s=1)
+    entry = {"matrix_min": m, "raw_matrix_min": None, "mode_matrix": None}
+    shared = plan_trip(pois, None, anchors, win, time_limit_s=1,
+                       day_matrices=[entry, entry])
+    assert shared == scalar
+
+
+def test_day_matrices_misaligned_length_raises():
+    pois = [make_poi("a", dwell_min=30)]
+    anchors, win, m = base_line(2, [1])
+    entry = {"matrix_min": m, "raw_matrix_min": None, "mode_matrix": None}
+    try:
+        plan_trip(pois, None, anchors, win, time_limit_s=1, day_matrices=[entry])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for misaligned day_matrices")
