@@ -164,6 +164,24 @@ def test_replan_day_keeps_done_and_resolves_rest(db, monkeypatch):
     assert out["total_travel_min"] == 10
 
 
+def test_replan_day_uses_the_days_stored_mode(db, monkeypatch):
+    """HYL-74 x HYL-94: a trip with per-day modes replans the tail on THAT day's mode,
+    not the scalar trip profile."""
+    tid = _base_trip(db, days=2)["id"]
+    t = store.get_trip(tid, db)
+    t.day_modes = ["foot", "car"]
+    db.commit()
+    profiles = []
+
+    def fake_matrix(coords, **kw):
+        profiles.append(kw.get("profile"))
+        return _zero_matrix(coords)
+
+    monkeypatch.setattr(main, "get_matrix_min", fake_matrix)
+    main.replan_day(tid, main.ReplanDayRequest(day_index=1, now="12:00"), db=db)
+    assert profiles == ["car"]
+
+
 def test_replan_day_position_fallbacks(db, monkeypatch):
     tid = _base_trip(db)["id"]
     captured = {}

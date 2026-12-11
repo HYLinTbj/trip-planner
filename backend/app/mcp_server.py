@@ -110,15 +110,20 @@ def plan_trip(days: int = 2, start: str = "09:00", end: str = "19:00",
               balance: int = 5, profile: str = "foot",
               locks: list[dict] | None = None, city: str = CITY,
               day_windows: list[dict] | None = None,
+              day_modes: list[str] | None = None,
               travel_buffer_pct: int = 0, travel_buffer_min: int = 0,
               stop_buffer_min: int = 0) -> dict:
     """Build a feasibility-checked itinerary over the library (respecting opening
-    hours, dwell time, and real travel time). `profile` is "foot" or "car". `locks`
+    hours, dwell time, and real travel time). `profile` is one of
+    foot | car | bicycle | transit | mixed (mixed = each leg takes the faster of walking
+    vs transit; transit/mixed need a transit-enabled city and the Valhalla engine). `locks`
     are the user's dispositions — each {poi_id, type, day?, time?} with
     type ∈ exclude | include | day | pin — pass them to re-optimize around fixed
     choices. Optionally pass `day_windows` (HYL-69) — one {start, end} ("HH:MM") per day —
     to give each day its own hours (early start, chill day); omit for the same start/end
-    every day. HYL-72 contingency buffers (all default 0, reserve real time):
+    every day. `day_modes` (HYL-74) gives each day its own profile — one entry per day,
+    e.g. ["car", "transit"] for a driving day-trip then a transit day; omit for the same
+    mode every day. HYL-72 contingency buffers (all default 0, reserve real time):
     `travel_buffer_pct`/`travel_buffer_min` pad every leg; `stop_buffer_min` pads each stop.
     Returns days→stops (with arrival/departure times) plus dropped POIs;
     check `feasible`/`reason` for infeasible locks."""
@@ -134,7 +139,8 @@ def plan_trip(days: int = 2, start: str = "09:00", end: str = "19:00",
                 [main.DayWindow(**w) for w in (day_windows or [])], start, end, days)
             return main._run(city, db, days, start, end, base_lat, base_lon,
                              balance, 3, profile, lock_objs, win,
-                             (travel_buffer_pct, travel_buffer_min, stop_buffer_min))
+                             (travel_buffer_pct, travel_buffer_min, stop_buffer_min),
+                             main._day_modes(day_modes, days))
     except Exception as exc:  # routing engine unreachable, bad lock, etc.
         return {"error": str(exc)}
 
@@ -144,6 +150,7 @@ def plan_route(day_anchors: list[dict], poi_refs: list[dict] | None = None,
                start: str = "09:00", end: str = "19:00", balance: int = 5,
                profile: str = "car", locks: list[dict] | None = None,
                day_windows: list[dict] | None = None,
+               day_modes: list[str] | None = None,
                travel_buffer_pct: int = 0, travel_buffer_min: int = 0,
                stop_buffer_min: int = 0) -> dict:
     """Plan a multi-leg trip (HYL-68): each day has its OWN start and end location, and the
@@ -153,7 +160,9 @@ def plan_route(day_anchors: list[dict], poi_refs: list[dict] | None = None,
     end_lat, end_lon, end_name?}. `poi_refs`: the candidate pool as {city, id} refs (from
     list_pois/add_poi across the towns on the route). Returns per-day legs (start → stops →
     end) + dropped POIs, each POI carrying a city-qualified id ("city:id") since the pool
-    spans towns — use that id (as returned) in any `locks` you pass. Errors if the route
+    spans towns — use that id (as returned) in any `locks` you pass. `day_modes` (HYL-74):
+    one profile per day (foot|car|bicycle|transit|mixed), e.g. drive the transfer day and
+    ride transit the city day; omit for the same mode every day. Errors if the route
     crosses regions (one regional engine can't route it yet) — keep anchors within one US
     region for now."""
     try:
@@ -163,6 +172,7 @@ def plan_route(day_anchors: list[dict], poi_refs: list[dict] | None = None,
             start=start, end=end, balance=balance, profile=profile,
             locks=[Lock(**lk) for lk in (locks or [])],
             day_windows=[main.DayWindow(**w) for w in (day_windows or [])],
+            day_modes=day_modes,
             travel_buffer_pct=travel_buffer_pct, travel_buffer_min=travel_buffer_min,
             stop_buffer_min=stop_buffer_min,
         )
@@ -178,13 +188,15 @@ def save_route_trip(title: str, day_anchors: list[dict], poi_refs: list[dict] | 
                     profile: str = "car", locks: list[dict] | None = None,
                     start_date: str | None = None, notes: str | None = None,
                     city: str = CITY, day_windows: list[dict] | None = None,
+                    day_modes: list[str] | None = None,
                     travel_buffer_pct: int = 0, travel_buffer_min: int = 0,
                     stop_buffer_min: int = 0) -> dict:
     """Solve and SAVE a road trip (HYL-68): per-day start/end `day_anchors` over a (city,id)
     `poi_refs` pool — like plan_route but persisted. Optionally pass `day_windows` (HYL-69),
-    one {start, end} per day, for per-day hours. HYL-72 contingency buffers
-    (travel_buffer_pct/_min pad legs, stop_buffer_min pads stops; all default 0) are persisted
-    so reoptimize honors them. Returns the saved trip (with its id).
+    one {start, end} per day, for per-day hours, and `day_modes` (HYL-74), one profile per
+    day (foot|car|bicycle|transit|mixed) — both persisted so reoptimize honors them.
+    HYL-72 contingency buffers (travel_buffer_pct/_min pad legs, stop_buffer_min pads stops;
+    all default 0) are persisted too. Returns the saved trip (with its id).
     Fails without saving if infeasible or the route crosses regions."""
     try:
         req = main.TripCreate(
@@ -194,6 +206,7 @@ def save_route_trip(title: str, day_anchors: list[dict], poi_refs: list[dict] | 
             start=start, end=end, balance=balance, profile=profile,
             locks=[Lock(**lk) for lk in (locks or [])], start_date=start_date, notes=notes,
             day_windows=[main.DayWindow(**w) for w in (day_windows or [])],
+            day_modes=day_modes,
             travel_buffer_pct=travel_buffer_pct, travel_buffer_min=travel_buffer_min,
             stop_buffer_min=stop_buffer_min,
         )
@@ -250,11 +263,14 @@ def save_trip(title: str, days: int = 2, start: str = "09:00", end: str = "19:00
               balance: int = 5, profile: str = "foot", locks: list[dict] | None = None,
               start_date: str | None = None, notes: str | None = None,
               city: str = CITY, day_windows: list[dict] | None = None,
+              day_modes: list[str] | None = None,
               travel_buffer_pct: int = 0, travel_buffer_min: int = 0,
               stop_buffer_min: int = 0) -> dict:
     """Solve and SAVE a named trip over `city`'s library so the user can review it
     later. `start_date` (YYYY-MM-DD) anchors day 1 on the calendar. Optionally pass
-    `day_windows` (HYL-69), one {start, end} per day, to give each day its own hours.
+    `day_windows` (HYL-69), one {start, end} per day, to give each day its own hours,
+    and `day_modes` (HYL-74), one profile per day (foot|car|bicycle|transit|mixed) —
+    both persisted so reoptimize honors them.
     HYL-72 contingency buffers (travel_buffer_pct/_min pad legs, stop_buffer_min pads stops;
     all default 0) are persisted so reoptimize honors them. The server solves with the same
     engine as plan_trip and persists the itinerary; returns the saved trip (with its `id`).
@@ -265,6 +281,7 @@ def save_trip(title: str, days: int = 2, start: str = "09:00", end: str = "19:00
                                   balance=balance, profile=profile, locks=locks or [],
                                   start_date=start_date, notes=notes,
                                   day_windows=[main.DayWindow(**w) for w in (day_windows or [])],
+                                  day_modes=day_modes,
                                   travel_buffer_pct=travel_buffer_pct,
                                   travel_buffer_min=travel_buffer_min,
                                   stop_buffer_min=stop_buffer_min)

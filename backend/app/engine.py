@@ -33,3 +33,6 @@ else:
 table_durations = _engine.table_durations
 to_minutes = _engine.to_minutes
 route_geometry = _engine.route_geometry   # HYL-70: decoded (lat, lon) road path for a leg chain
+route_geometry_segments = _engine.route_geometry_segments   # HYL-74: per-leg mixed-mode paths
+depart_date = _engine.depart_date                           # HYL-73: representative transit date
+transit_route_seconds = _engine.transit_route_seconds       # HYL-73: one leg at a real departure

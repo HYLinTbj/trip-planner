@@ -245,7 +245,7 @@ def test_reoptimize_base_passes_stored_day_windows(db, monkeypatch):
     captured = {}
 
     def fake_run(city, db, days, start, end, blat, blon, balance, tl, profile, locks,
-                 day_windows=None, buffers=(0, 0, 0), day_hour_keys=None):
+                 day_windows=None, buffers=(0, 0, 0), day_modes=None, day_hour_keys=None):
         captured["win"] = day_windows
         return _TWO_DAY_CANNED
 
@@ -288,10 +288,105 @@ def test_reoptimize_base_passes_stored_buffers(db, monkeypatch):
     captured = {}
 
     def fake_run(city, db, days, start, end, blat, blon, balance, tl, profile, locks,
-                 day_windows=None, buffers=(0, 0, 0), day_hour_keys=None):
+                 day_windows=None, buffers=(0, 0, 0), day_modes=None, day_hour_keys=None):
         captured["buffers"] = buffers
         return _BUF_CANNED
 
     monkeypatch.setattr(main, "_run", fake_run)
     main.reoptimize_trip(tid, db=db)
     assert captured["buffers"] == (20, 5, 10)   # the stored contingency triple
+
+
+# --- HYL-74: per-stop travel modes survive the save/load round trip ----------------------
+
+_MIXED_CANNED = {
+    "feasible": True, "total_travel_min": 25, "dropped": [],
+    "days": [{
+        "stops": [
+            {"poi_id": "m1", "name": "Museum", "lat": 39.7, "lon": -104.9,
+             "dwell": 60, "arrival": 600, "departure": 660, "travel_in": 15,
+             "mode_in": "transit"},
+            {"poi_id": "m2", "name": "Park", "lat": 39.71, "lon": -104.91,
+             "dwell": 30, "arrival": 700, "departure": 730, "travel_in": 5,
+             "mode_in": "foot"},
+        ],
+        "return_hhmm": "12:30", "travel_min": 25, "return_mode": "transit",
+    }],
+}
+
+
+def test_trip_out_merges_stop_modes_from_result(db):
+    # mode_in has no trip_stops column (like buffer_in, per-stop extras ride in the
+    # result snapshot) — but unlike buffer_in it must surface on load, because the
+    # frontend needs it to request per-leg geometry for a restored mixed trip.
+    store.add_city("Denver", 39.75, -104.99, "west", db)
+    out = main.create_trip(main.TripCreate(
+        city="denver", title="MX", mode="base", days=1, base_lat=39.75, base_lon=-104.99,
+        profile="mixed", result=_MIXED_CANNED), db)
+    stops = out["days"][0]["stops"]
+    assert [s["mode_in"] for s in stops] == ["transit", "foot"]
+    assert out["days"][0]["return_mode"] == "transit"
+    # and again on a fresh read (rows + snapshot, not the create-path echo)
+    got = main.get_trip(out["id"], db=db)
+    assert [s["mode_in"] for s in got["days"][0]["stops"]] == ["transit", "foot"]
+    assert got["days"][0]["return_mode"] == "transit"
+
+
+def test_trip_out_no_mode_keys_for_single_mode_trips(db):
+    store.add_city("Denver", 39.75, -104.99, "west", db)
+    canned = {"feasible": True, "total_travel_min": 0, "dropped": [],
+              "days": [{"stops": [
+                  {"poi_id": "m1", "name": "Museum", "lat": 39.7, "lon": -104.9,
+                   "dwell": 60, "arrival": 600, "departure": 660, "travel_in": 15}],
+                  "return_hhmm": "12:00", "travel_min": 30}]}
+    out = main.create_trip(main.TripCreate(
+        city="denver", title="FT", mode="base", days=1, base_lat=39.75, base_lon=-104.99,
+        result=canned), db)
+    assert "mode_in" not in out["days"][0]["stops"][0]
+    assert "return_mode" not in out["days"][0]
+
+
+# --- HYL-74 tier 2: per-day modes persist + drive re-optimize ------------------------------
+
+_DM_CANNED = {"feasible": True, "total_travel_min": 0, "dropped": [],
+              "days": [{"stops": [], "return_hhmm": "18:00", "travel_min": 0, "mode": "car"},
+                       {"stops": [], "return_hhmm": "18:00", "travel_min": 0, "mode": "transit"}]}
+
+
+def _day_modes_trip(db):
+    store.add_city("Denver", 39.75, -104.99, "west", db)
+    return main.create_trip(main.TripCreate(
+        city="denver", title="DM", mode="base", days=2, base_lat=39.75, base_lon=-104.99,
+        profile="foot", day_modes=["car", "transit"], result=_DM_CANNED), db)
+
+
+def test_base_trip_persists_day_modes(db):
+    out = _day_modes_trip(db)
+    assert store.get_trip(out["id"], db).day_modes == ["car", "transit"]
+    # display comes from the result snapshot
+    assert [d["mode"] for d in out["days"]] == ["car", "transit"]
+    got = main.get_trip(out["id"], db=db)
+    assert [d["mode"] for d in got["days"]] == ["car", "transit"]
+
+
+def test_day_modes_null_for_pre_feature_trips(db):
+    store.add_city("Denver", 39.75, -104.99, "west", db)
+    out = main.create_trip(main.TripCreate(
+        city="denver", title="NM", mode="base", days=1, base_lat=39.75, base_lon=-104.99,
+        result=_BUF_CANNED), db)
+    assert store.get_trip(out["id"], db).day_modes is None
+    assert "mode" not in out["days"][0]
+
+
+def test_reoptimize_base_passes_stored_day_modes(db, monkeypatch):
+    tid = _day_modes_trip(db)["id"]
+    captured = {}
+
+    def fake_run(city, db, days, start, end, blat, blon, balance, tl, profile, locks,
+                 day_windows=None, buffers=(0, 0, 0), day_modes=None, day_hour_keys=None):
+        captured["day_modes"] = day_modes
+        return _DM_CANNED
+
+    monkeypatch.setattr(main, "_run", fake_run)
+    main.reoptimize_trip(tid, db=db)
+    assert captured["day_modes"] == ["car", "transit"]

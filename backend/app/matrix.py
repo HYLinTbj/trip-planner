@@ -98,3 +98,30 @@ def get_matrix_min(
         cache[key] = matrix
         Path(cache_path).write_text(json.dumps(cache))
     return matrix
+
+
+def get_mixed_matrix_min(
+    coords: list[tuple[float, float]],
+    cache_path: str | Path | None = None,
+    base_url: str | None = None,
+) -> tuple[list[list[int]], list[list[str]]]:
+    """HYL-74 `mixed` profile: every leg independently takes the faster of walk vs
+    transit (freely mixable modes — no vehicle to keep track of). Returns the
+    element-wise min of the foot and transit matrices plus a parallel N x N mode
+    matrix ("foot" | "transit") recording which mode won each arc.
+
+    Both source matrices go through `get_matrix_min` and are cached under their own
+    profile keys; the derived min is NOT cached (it's cheap to recombine, and caching
+    it would triple the entries for the same coords). Ties and the diagonal go to
+    "foot" (no fare/schedule risk); a one-sided UNREACHABLE picks the reachable mode
+    automatically via min(); a both-ways-dead arc stays UNREACHABLE (mode "foot" is
+    inert there — the solver never rides that arc). Mode choice happens on the RAW
+    minutes: `inflate_travel` (HYL-72) pads both modes monotonically, so applying it
+    to the min matrix afterwards can't flip which mode won.
+    """
+    foot = get_matrix_min(coords, profile="foot", cache_path=cache_path, base_url=base_url)
+    transit = get_matrix_min(coords, profile="transit", cache_path=cache_path, base_url=base_url)
+    merged = [[min(f, t) for f, t in zip(fr, tr)] for fr, tr in zip(foot, transit)]
+    modes = [["transit" if t < f else "foot" for f, t in zip(fr, tr)]
+             for fr, tr in zip(foot, transit)]
+    return merged, modes

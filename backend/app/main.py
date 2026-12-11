@@ -23,12 +23,17 @@ from sqlalchemy.orm import Session
 from . import places, store
 from .candidates import ground
 from .db import get_session
-from .engine import (DEFAULT_PROFILE, base_url as engine_base_url,
-                     route_geometry as engine_route_geometry, table_durations, to_minutes)
+from .engine import (DEFAULT_PROFILE, ROUTING_ENGINE, base_url as engine_base_url,
+                     depart_date as engine_depart_date,
+                     route_geometry as engine_route_geometry,
+                     route_geometry_segments as engine_route_geometry_segments,
+                     table_durations, to_minutes,
+                     transit_route_seconds as engine_transit_route_seconds)
 from .geocode import reverse as geocode_reverse, search as geocode_search
 from .llm import LLMNotConfigured, propose_candidates
-from .matrix import get_matrix_min, inflate_travel
+from .matrix import get_matrix_min, get_mixed_matrix_min, inflate_travel
 from .models import POI, DayAnchor, DayWindow, Lock, POICreate, SuggestRequest
+from .retime import apply_retimed_arcs, retime_plan
 from .solver import hhmm_to_min, min_to_hhmm, plan_trip
 
 app = FastAPI(title="Trip Planner")
@@ -45,6 +50,12 @@ BASE_NAME = os.environ.get("BASE_NAME", "Kyoto Station")
 CITY_LABEL = os.environ.get("CITY_LABEL", "")
 # City the un-parameterized endpoints fall back to (phase-3 UI passes ?city=).
 DEFAULT_CITY = os.environ.get("DEFAULT_CITY", "denver")
+
+# HYL-73 phase 2: the time-aware re-solve loop. Extra solves allowed beyond the first
+# (0 disables the loop entirely — phase-1 reporting still runs), and the max retimed
+# drift (minutes) tolerated without triggering a re-solve.
+RETIME_MAX_RESOLVES = int(os.environ.get("RETIME_MAX_RESOLVES", "2"))
+RETIME_DELTA_OK_MIN = int(os.environ.get("RETIME_DELTA_OK_MIN", "5"))
 
 
 @app.get("/health")
@@ -186,6 +197,39 @@ def _day_windows_min(day_windows, start: str, end: str, num_days: int) -> list[t
     return out
 
 
+PROFILES = {"foot", "car", "bicycle", "transit", "mixed"}
+
+
+def _retime_depart_iso(depart_min: int) -> str | None:
+    """ISO departure for a re-timed leg, on the representative service date. None once
+    the leave time has drifted past midnight — wrapping (% 1440) would query the SAME
+    date's morning (the previous night's schedule), returning an unrealistically fast
+    leg; the honest move is to keep the matrix value (the day is already blown, and the
+    day-end violation flags it)."""
+    if not 0 <= depart_min < 1440:
+        return None
+    return f"{engine_depart_date()}T{min_to_hhmm(depart_min)}"
+
+
+def _day_modes(day_modes: list[str] | None, num_days: int) -> list[str] | None:
+    """Validated per-day travel modes (HYL-74 tier 2), or None when the trip-wide
+    profile applies to every day (empty/None input — fully backward compatible).
+    Mirrors _day_windows_min: exactly one entry per day, each a known profile."""
+    if not day_modes:
+        return None
+    if len(day_modes) != num_days:
+        raise HTTPException(
+            status_code=422,
+            detail=f"day_modes needs exactly {num_days} "
+                   f"entr{'y' if num_days == 1 else 'ies'} (one per day); got {len(day_modes)}.")
+    for m in day_modes:
+        if m not in PROFILES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"day_modes entries must be one of foot|car|bicycle|transit|mixed (got '{m}').")
+    return list(day_modes)
+
+
 _WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
@@ -197,9 +241,8 @@ def _day_keys(start_date: date | None, num_days: int) -> list[str] | None:
         return None
     return [_WEEKDAYS[(start_date + timedelta(days=i)).weekday()] for i in range(num_days)]
 
-
 def _solve(pois, anchors, day_windows, balance, time_limit, profile, base_url, locks, base,
-           travel_buffer_pct=0, travel_buffer_min=0, stop_buffer_min=0,
+           travel_buffer_pct=0, travel_buffer_min=0, stop_buffer_min=0, day_modes=None,
            day_hour_keys=None) -> dict:
     """Core solve + map-shaping over per-day (start, end) anchors and per-day time windows.
 
@@ -213,6 +256,10 @@ def _solve(pois, anchors, day_windows, balance, time_limit, profile, base_url, l
     `travel_buffer_min` pad every leg of the matrix before the solve (so objective, Time
     dimension, and reported travel stay consistent); `stop_buffer_min` adds a per-stop pad
     inside the solver's Time callback without shrinking opening-hours windows.
+
+    `day_modes` (HYL-74 tier 2): a validated per-day profile list (one entry per day) —
+    each day (vehicle) travels on its own mode's matrix. None = the scalar `profile`
+    everywhere, taking exactly the single-matrix path.
     """
     # Validate every pin's arrival time before it reaches the solver's bare hhmm_to_min
     # (where "12:70" would silently become 13:10). This is the shared choke for all solve
@@ -224,19 +271,54 @@ def _solve(pois, anchors, day_windows, balance, time_limit, profile, base_url, l
     anchor_coords = [(a[k][0], a[k][1]) for a in anchors for k in (0, 1)]
     day_anchors = [(2 * i, 2 * i + 1) for i in range(len(anchors))]
     coords = anchor_coords + [(p.lat, p.lon) for p in pois]
+    modes = day_modes or [profile or DEFAULT_PROFILE] * len(anchors)
+    # HYL-74 `mixed` must branch BEFORE get_matrix_min: an unknown profile would fall
+    # through valhalla.costing_for's pedestrian default and silently cache a foot
+    # matrix under a "mixed" key. One matrix per DISTINCT mode — days sharing a mode
+    # share the same objects (the solver dedups by identity), and each source matrix
+    # is already disk-cached per profile.
+    if "mixed" in modes and ROUTING_ENGINE == "osrm":
+        raise HTTPException(status_code=422,
+                            detail="The mixed walk+transit profile needs the Valhalla engine.")
     try:
-        matrix = get_matrix_min(coords, profile=profile or DEFAULT_PROFILE,
-                                cache_path=str(CACHE_PATH), base_url=base_url)
+        mats = {}
+        for m in dict.fromkeys(modes):
+            if m == "mixed":
+                mm, mo = get_mixed_matrix_min(coords, cache_path=str(CACHE_PATH),
+                                              base_url=base_url)
+            else:
+                mm = get_matrix_min(coords, profile=m, cache_path=str(CACHE_PATH),
+                                    base_url=base_url)
+                mo = None
+            # Pad every leg for contingency (kept out of the on-disk cache so it stays
+            # buffer-agnostic). The solve runs on the inflated matrix, but the raw one is
+            # handed alongside so reporting can split real travel from the reserved buffer
+            # (HYL-92). For mixed, modes were decided on the raw min — inflation is
+            # monotonic, so it can't flip which mode won an arc.
+            mats[m] = {"raw": mm, "mode": mo,
+                       "inflated": inflate_travel(mm, travel_buffer_pct, travel_buffer_min)}
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"Routing engine unreachable: {exc}") from exc
 
-    # Pad every leg for contingency (kept out of the on-disk cache so it stays buffer-agnostic).
-    # The solve runs on the inflated matrix, but the raw one is handed alongside so reporting
-    # can split real travel from the reserved buffer (HYL-92).
-    inflated = inflate_travel(matrix, travel_buffer_pct, travel_buffer_min)
-    res = plan_trip(pois, inflated, day_anchors, day_windows, time_limit, balance=balance,
-                    locks=locks, stop_buffer_min=stop_buffer_min, raw_matrix_min=matrix,
-                    day_hour_keys=day_hour_keys)
+    # API honesty: in a city with no usable transit the mixed min-matrix IS the foot
+    # matrix, and a "mixed" plan is silently pure walking. The frontend gates the option
+    # per city, but API/MCP callers deserve a signal (never let an approximation
+    # masquerade). Not a 422 — the plan is still valid, just not what the name implies.
+    mixed_all_foot = "mixed" in mats and not any(
+        c == "transit" for row in mats["mixed"]["mode"] for c in row)
+
+    def solve() -> dict:
+        if day_modes:
+            day_matrices = [{"matrix_min": mats[m]["inflated"], "raw_matrix_min": mats[m]["raw"],
+                             "mode_matrix": mats[m]["mode"]} for m in modes]
+            return plan_trip(pois, None, day_anchors, day_windows, time_limit, balance=balance,
+                             locks=locks, stop_buffer_min=stop_buffer_min,
+                             day_matrices=day_matrices, day_hour_keys=day_hour_keys)
+        m0 = mats[modes[0]]                   # scalar profile: today's exact single-matrix path
+        return plan_trip(pois, m0["inflated"], day_anchors, day_windows, time_limit,
+                         balance=balance, locks=locks, stop_buffer_min=stop_buffer_min,
+                         raw_matrix_min=m0["raw"], mode_matrix=m0["mode"],
+                         day_hour_keys=day_hour_keys)
 
     def stop_out(s: dict) -> dict:
         p = by_id[s["poi_id"]]
@@ -246,41 +328,147 @@ def _solve(pois, anchors, day_windows, balance, time_limit, profile, base_url, l
             "departure_hhmm": min_to_hhmm(s["departure"]),
         }
 
-    out = {
-        "feasible": res.get("feasible", True),
-        "reason": res.get("reason"),
-        "days": [
-            {
-                "stops": [stop_out(s) for s in d["stops"]],
-                "return_hhmm": min_to_hhmm(d["return_min"]),
-                "travel_min": d["travel_min"],
-                "buffer_min": d["buffer_min"],   # HYL-92: reserved travel padding, kept distinct from travel
-                "day_start": min_to_hhmm(day_windows[i][0]),
-                "day_end": min_to_hhmm(day_windows[i][1]),
-                "start": {"lat": anchors[i][0][0], "lon": anchors[i][0][1], "name": anchors[i][0][2]},
-                "end": {"lat": anchors[i][1][0], "lon": anchors[i][1][1], "name": anchors[i][1][2]},
-            }
-            for i, d in enumerate(res["days"])
-        ],
-        "dropped": [
-            {"poi_id": pid, "name": by_id[pid].name, "lat": by_id[pid].lat,
-             "lon": by_id[pid].lon, "importance": by_id[pid].importance}
-            for pid in (res["dropped"] + res["auto_dropped"])
-        ],
-        "total_travel_min": res["total_travel_min"],
-        "total_buffer_min": res["total_buffer_min"],   # HYL-92: total reserved travel padding
-        "profile": profile or DEFAULT_PROFILE,   # the solved costing, so /route-geometry matches it
-    }
-    if base is not None:                      # base trips still expose a single "base"
-        out["base"] = {"lat": base[0], "lon": base[1]}
+    def shape(res: dict) -> dict:
+        out = {
+            "feasible": res.get("feasible", True),
+            "reason": res.get("reason"),
+            "days": [
+                {
+                    "stops": [stop_out(s) for s in d["stops"]],
+                    "return_hhmm": min_to_hhmm(d["return_min"]),
+                    "travel_min": d["travel_min"],
+                    "buffer_min": d["buffer_min"],   # HYL-92: reserved travel padding, kept distinct from travel
+                    "day_start": min_to_hhmm(day_windows[i][0]),
+                    "day_end": min_to_hhmm(day_windows[i][1]),
+                    "start": {"lat": anchors[i][0][0], "lon": anchors[i][0][1], "name": anchors[i][0][2]},
+                    "end": {"lat": anchors[i][1][0], "lon": anchors[i][1][1], "name": anchors[i][1][2]},
+                    # HYL-74: the mode of the leg to the day's end anchor (mixed profile only)
+                    **({"return_mode": d["return_mode"]} if "return_mode" in d else {}),
+                    # HYL-74 tier 2: this day's own travel mode (only when day_modes were given)
+                    **({"mode": modes[i]} if day_modes else {}),
+                }
+                for i, d in enumerate(res["days"])
+            ],
+            "dropped": [
+                {"poi_id": pid, "name": by_id[pid].name, "lat": by_id[pid].lat,
+                 "lon": by_id[pid].lon, "importance": by_id[pid].importance}
+                for pid in (res["dropped"] + res["auto_dropped"])
+            ],
+            "total_travel_min": res["total_travel_min"],
+            "total_buffer_min": res["total_buffer_min"],   # HYL-92: total reserved travel padding
+            "profile": profile or DEFAULT_PROFILE,   # the solved costing, so /route-geometry matches it
+        }
+        if base is not None:                  # base trips still expose a single "base"
+            out["base"] = {"lat": base[0], "lon": base[1]}
+        if mixed_all_foot:
+            out["warnings"] = ["No usable transit found here — every mixed leg falls "
+                               "back to walking."]
+        return out
+
+    out = shape(solve())
+
+    # HYL-73 phase 1: the matrix priced every transit leg at ONE representative departure;
+    # re-query each transit leg at its actual planned clock time and surface the drift as
+    # a parallel view + warnings. Best-effort and Valhalla-only (OSRM has no transit);
+    # canonical numbers stay untouched. Gated per day under day_modes (HYL-74 tier 2):
+    # only transit/mixed days are re-timed.
+    if not (out["feasible"] and any(m in ("transit", "mixed") for m in modes)
+            and ROUTING_ENGINE != "osrm"):
+        return out
+
+    def leg_seconds(a, b, depart_min):
+        depart = _retime_depart_iso(depart_min)
+        if depart is None:
+            return None
+        return engine_transit_route_seconds(a, b, base_url, depart)
+
+    pins = {lk.poi_id: hhmm_to_min(lk.time) for lk in locks
+            if lk.type == "pin" and lk.time}
+
+    def retime(o: dict) -> dict | None:
+        return retime_plan(o["days"], day_windows, by_id, pins,
+                           stop_buffer_min=stop_buffer_min, leg_seconds=leg_seconds,
+                           day_modes=modes if day_modes else None)
+
+    retiming = retime(out)
+    if retiming is None:
+        return out
+
+    # HYL-73 phase 2: feed the retimed leg minutes BACK into the matrix and re-solve, so
+    # the schedule (order + drops) adapts to real departure-time transit — not just the
+    # report. Solution-leg re-pricing: only chosen arcs are updated (max rule — arcs never
+    # get faster), unchosen arcs keep the representative estimate; iterate to a cap and
+    # keep the best solution seen (fewest violations, then least drift). Solve 1 seeds
+    # `best`, so the response is never worse than the phase-1 output.
+    def max_delta(rt: dict) -> int:
+        return max([s["delta_min"] for d in rt["days"] for s in d["stops"]]
+                   + [d["return_delta_min"] for d in rt["days"]], default=0)
+
+    def score(rt: dict) -> tuple[int, int]:
+        return (rt["violations"],
+                sum(s["delta_min"] for d in rt["days"] for s in d["stops"])
+                + sum(d["return_delta_min"] for d in rt["days"]))
+
+    node_of = {p.id: 2 * len(anchors) + k for k, p in enumerate(pois)}
+    transit_modes = [m for m in dict.fromkeys(modes) if m in ("transit", "mixed")]
+    foot_matrix = None                        # the mixed clamp's reference; a free cache hit
+    best = (out, retiming)
+    resolves = 0
+    copied = False
+    while (retiming["violations"] > 0 or max_delta(retiming) >= RETIME_DELTA_OK_MIN) \
+            and resolves < RETIME_MAX_RESOLVES:
+        if not copied:
+            # Defensive copies before the first write: with zero buffers inflate_travel
+            # returns the raw object itself, and the raw/mode matrices must not leak
+            # retimed values outside this solve.
+            for m in transit_modes:
+                mats[m]["raw"] = [row[:] for row in mats[m]["raw"]]
+                if mats[m]["mode"] is not None:
+                    mats[m]["mode"] = [row[:] for row in mats[m]["mode"]]
+            copied = True
+        if "mixed" in transit_modes and foot_matrix is None:
+            foot_matrix = get_matrix_min(coords, profile="foot", cache_path=str(CACHE_PATH),
+                                         base_url=base_url)
+        changed = 0
+        for m in transit_modes:
+            # Each day's legs write into ITS mode's matrix; a synthetic gate keeps the
+            # other entries' days out (their mode string won't pass the transit check).
+            gate = [dm if dm == m else "foot" for dm in modes] if day_modes else None
+            changed += apply_retimed_arcs(
+                mats[m]["raw"], retiming["days"], out["days"], node_of, day_anchors,
+                day_modes=gate,
+                foot=foot_matrix if m == "mixed" else None,
+                mode_matrix=mats[m]["mode"])
+        if changed == 0:                      # fixed point — nothing new learned
+            break
+        for m in transit_modes:
+            mats[m]["inflated"] = inflate_travel(mats[m]["raw"],
+                                                 travel_buffer_pct, travel_buffer_min)
+        out2 = shape(solve())
+        resolves += 1
+        if not out2["feasible"]:              # slower arcs broke a lock — keep best
+            break
+        rt2 = retime(out2)
+        if rt2 is None:                       # e.g. every leg flipped to foot — perfect
+            best = (out2, None)
+            break
+        if score(rt2) < score(best[1]):
+            best = (out2, rt2)
+        out, retiming = out2, rt2             # continue from the newest state
+
+    out, retiming = best
+    if retiming is not None:
+        retiming["iterations"] = 1 + resolves   # total solves this response reflects
+        out["retiming"] = retiming
     return out
 
 
 def _run(city, db, days, start, end, base_lat, base_lon, balance, time_limit, profile, locks,
-         day_windows=None, buffers=(0, 0, 0), day_hour_keys=None) -> dict:
+         day_windows=None, buffers=(0, 0, 0), day_modes=None, day_hour_keys=None) -> dict:
     """Base-mode solve: one hotel — every day starts and ends at the base. `day_windows`
     (per-day (start_min, end_min)) defaults to the scalar start/end repeated for every day.
     `buffers` is the HYL-72 (travel_pct, travel_min, stop_min) contingency triple;
+    `day_modes` the validated HYL-74 per-day profile list (None = scalar profile);
     `day_hour_keys` the HYL-97 per-day weekday keys (None = undated)."""
     pois = list(store.load_pois(city, db).values())
     anchors = [((base_lat, base_lon, None), (base_lat, base_lon, None)) for _ in range(days)]
@@ -288,11 +476,12 @@ def _run(city, db, days, start, end, base_lat, base_lon, balance, time_limit, pr
     return _solve(pois, anchors, win, balance, time_limit,
                   profile, _engine_url(city, db), locks, base=(base_lat, base_lon),
                   travel_buffer_pct=buffers[0], travel_buffer_min=buffers[1],
-                  stop_buffer_min=buffers[2], day_hour_keys=day_hour_keys)
+                  stop_buffer_min=buffers[2], day_modes=day_modes,
+                  day_hour_keys=day_hour_keys)
 
 
 def _run_route(pois, anchors, start, end, balance, time_limit, profile, locks,
-               day_windows=None, buffers=(0, 0, 0), day_hour_keys=None) -> dict:
+               day_windows=None, buffers=(0, 0, 0), day_modes=None, day_hour_keys=None) -> dict:
     """Route-mode solve (HYL-68): per-day (start, end) anchors over a candidate `pois` pool,
     with per-day time windows (HYL-69; defaults to the scalar start/end for every day) and
     HYL-72 `buffers` = (travel_pct, travel_min, stop_min) contingency padding.
@@ -312,7 +501,8 @@ def _run_route(pois, anchors, start, end, balance, time_limit, profile, locks,
     return _solve(pois, anchors, win, balance, time_limit,
                   profile, engine_base_url(region=region), locks, base=None,
                   travel_buffer_pct=buffers[0], travel_buffer_min=buffers[1],
-                  stop_buffer_min=buffers[2], day_hour_keys=day_hour_keys)
+                  stop_buffer_min=buffers[2], day_modes=day_modes,
+                  day_hour_keys=day_hour_keys)
 
 
 @app.get("/plan")
@@ -339,6 +529,7 @@ class ReplanRequest(BaseModel):
     profile: str | None = None
     locks: list[Lock] = []
     day_windows: list[DayWindow] = []   # HYL-69: per-day overrides; empty = uniform start/end
+    day_modes: list[str] | None = None  # HYL-74: per-day profiles; empty/None = `profile` everywhere
     # HYL-72 contingency buffers (all default to no-op): pad every leg by a % and/or a flat
     # floor, and reserve a flat per-stop cushion. All reserve real time.
     travel_buffer_pct: int = Field(0, ge=0, le=300)
@@ -352,7 +543,8 @@ def replan(req: ReplanRequest, db: Session = Depends(get_session)) -> dict:
     win = _day_windows_min(req.day_windows, req.start, req.end, req.days)
     buffers = (req.travel_buffer_pct, req.travel_buffer_min, req.stop_buffer_min)
     return _run(req.city, db, req.days, req.start, req.end, req.base_lat, req.base_lon,
-                req.balance, req.time_limit, req.profile, req.locks, win, buffers)
+                req.balance, req.time_limit, req.profile, req.locks, win, buffers,
+                _day_modes(req.day_modes, req.days))
 
 
 class POIRef(BaseModel):
@@ -374,6 +566,7 @@ class RoutePlanRequest(BaseModel):
     profile: str | None = None
     locks: list[Lock] = []
     day_windows: list[DayWindow] = []   # HYL-69: per-day overrides; empty = uniform start/end
+    day_modes: list[str] | None = None  # HYL-74: per-day profiles; empty/None = `profile` everywhere
     # HYL-72 contingency buffers (all default to no-op); see ReplanRequest.
     travel_buffer_pct: int = Field(0, ge=0, le=300)
     travel_buffer_min: int = Field(0, ge=0)
@@ -392,7 +585,8 @@ def plan_route(req: RoutePlanRequest, db: Session = Depends(get_session)) -> dic
     win = _day_windows_min(req.day_windows, req.start, req.end, len(req.day_anchors))
     buffers = (req.travel_buffer_pct, req.travel_buffer_min, req.stop_buffer_min)
     return _run_route(pois, anchors, req.start, req.end, req.balance, req.time_limit,
-                      req.profile, req.locks, win, buffers)
+                      req.profile, req.locks, win, buffers,
+                      _day_modes(req.day_modes, len(req.day_anchors)))
 
 
 class RouteGeometryRequest(BaseModel):
@@ -404,6 +598,12 @@ class RouteGeometryRequest(BaseModel):
     profile: str | None = None
     mode: str = "base"                       # "route" resolves the region from the day anchors
     days: list[list[tuple[float, float]]] = []
+    # HYL-74: per-day leg modes (foot|car|bicycle|transit — a mixed day sends its per-leg
+    # foot/transit split, a single-mode day a uniform list), len(days[i]) - 1 per day. A
+    # day with modes returns {"segments": [{"mode", "path"}, ...]} instead of one path,
+    # each leg routed with its own costing (leg_modes wins over `profile` there).
+    # None / a null day entry keeps the single-path shape.
+    leg_modes: list[list[str] | None] | None = None
 
 
 @app.post("/route-geometry")
@@ -411,6 +611,20 @@ def route_geometry(req: RouteGeometryRequest, db: Session = Depends(get_session)
     """Decoded (lat, lon) road path per day for the submitted ordered points — no solve, no
     persistence (a pure derived view, fetched only when the user toggles 'show actual routes').
     A day the engine can't route comes back null and the frontend keeps a straight line for it."""
+    if req.leg_modes is not None:
+        if len(req.leg_modes) != len(req.days):
+            raise HTTPException(status_code=422, detail="leg_modes must align 1:1 with days.")
+        for day, modes in zip(req.days, req.leg_modes):
+            if modes is None:
+                continue
+            if len(modes) != max(len(day) - 1, 0):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Each day's leg_modes needs one mode per leg (len(day) - 1).")
+            if not set(modes) <= {"foot", "car", "bicycle", "transit"}:
+                raise HTTPException(status_code=422,
+                                    detail="leg_modes are foot|car|bicycle|transit "
+                                           "(a mixed day sends its per-leg foot/transit modes).")
     if req.mode == "route":
         anchors = [day[k] for day in req.days if len(day) >= 2 for k in (0, -1)]
         region = places.region_for_points(anchors)
@@ -422,8 +636,22 @@ def route_geometry(req: RouteGeometryRequest, db: Session = Depends(get_session)
         url = engine_base_url(region=region)
     else:
         url = _engine_url(req.city, db)
-    return {"days": [engine_route_geometry(day, req.profile, url) if len(day) >= 2 else None
-                     for day in req.days]}
+
+    def day_out(i: int, day):
+        if len(day) < 2:
+            return None
+        modes = req.leg_modes[i] if req.leg_modes else None
+        if modes:
+            # A uniform-mode day (per-day modes send leg_modes for every day) keeps the
+            # single whole-chain call — 1 /route instead of one per leg. The old
+            # single-path shape comes back; the client renders both.
+            if len(set(modes)) == 1:
+                return engine_route_geometry(day, modes[0], url)
+            segs = engine_route_geometry_segments(day, modes, url)
+            return {"segments": segs} if segs else None
+        return engine_route_geometry(day, req.profile, url)
+
+    return {"days": [day_out(i, day) for i, day in enumerate(req.days)]}
 
 
 # --- POI library: list / create / delete (the write path behind "add a POI") --
@@ -526,6 +754,7 @@ class TripCreate(BaseModel):
     day_anchors: list[DayAnchor] = []  # route mode: per-day (start, end) anchors
     poi_refs: list[POIRef] = []        # route mode: the (city, id) candidate pool
     day_windows: list[DayWindow] = []  # HYL-69: per-day overrides; empty = uniform start/end
+    day_modes: list[str] | None = None # HYL-74: per-day profiles; empty/None = `profile` everywhere
     # HYL-72 contingency buffers (all default to no-op); persisted so re-optimize honors them.
     travel_buffer_pct: int = Field(0, ge=0, le=300)
     travel_buffer_min: int = Field(0, ge=0)
@@ -560,18 +789,29 @@ def _trip_out(t, stops) -> dict:
     for di in range(t.num_days):
         day_stops = [s for s in stops if s.day_index == di]   # already itinerary-ordered
         rd = res_days[di] if di < len(res_days) else {}
-        dw = windows[di] if di < len(windows) else None
-        days.append({
-            "day_index": di,
-            "date": (t.start_date + timedelta(days=di)).isoformat() if t.start_date else None,
-            "stops": [{
+        rd_stops = rd.get("stops", [])
+
+        def stop_dict(si: int, s) -> dict:
+            out = {
                 "poi_id": s.poi_id, "name": s.name, "lat": s.lat, "lon": s.lon,
                 "dwell": s.dwell_min, "travel_in": s.travel_in_min,
                 "arrival": s.arrival_min, "departure": s.departure_min,
                 "arrival_hhmm": min_to_hhmm(s.arrival_min),
                 "departure_hhmm": min_to_hhmm(s.departure_min),
                 "status": s.status,   # HYL-93 day-of progress: planned | done | skipped
-            } for s in day_stops],
+            }
+            # HYL-74: mode_in has no trip_stops column (per-stop extras ride in the result
+            # snapshot, like buffer_in). Merge it back positionally — rows were built from
+            # this same result, so index si is the same stop.
+            if si < len(rd_stops) and "mode_in" in rd_stops[si]:
+                out["mode_in"] = rd_stops[si]["mode_in"]
+            return out
+
+        dw = windows[di] if di < len(windows) else None
+        days.append({
+            "day_index": di,
+            "date": (t.start_date + timedelta(days=di)).isoformat() if t.start_date else None,
+            "stops": [stop_dict(si, s) for si, s in enumerate(day_stops)],
             "travel_min": rd.get("travel_min"),
             "buffer_min": rd.get("buffer_min"),   # HYL-92: reserved travel padding (from the result snapshot)
             "return_hhmm": rd.get("return_hhmm"),
@@ -579,6 +819,9 @@ def _trip_out(t, stops) -> dict:
             "day_end": min_to_hhmm(dw[1]) if dw else None,
             "start": rd.get("start"),    # route trips: per-day anchors (None for base trips)
             "end": rd.get("end"),
+            **({"return_mode": rd["return_mode"]} if "return_mode" in rd else {}),
+            # HYL-74 tier 2: the day's own travel mode, from the result snapshot
+            **({"mode": rd["mode"]} if "mode" in rd else {}),
         })
     out = {
         **_trip_summary(t, sum(len(d["stops"]) for d in days)),
@@ -610,18 +853,19 @@ def _route_solve_and_meta(req: "TripCreate", db: Session):
                for a in req.day_anchors]
     win = _day_windows_min(req.day_windows, req.start, req.end, len(req.day_anchors))
     buffers = (req.travel_buffer_pct, req.travel_buffer_min, req.stop_buffer_min)
+    dm = _day_modes(req.day_modes, len(req.day_anchors))
     result = req.result
     # Solve now (this is where the within-region guard runs); a client-supplied result is
     # trusted as-is — same as base mode — since it came from a prior region-checked solve.
     if result is None:   # the server's plan is the source of truth
         result = _run_route(pois, anchors, req.start, req.end, req.balance, req.time_limit,
-                            req.profile, req.locks, win, buffers,
+                            req.profile, req.locks, win, buffers, dm,
                             _day_keys(req.start_date, len(req.day_anchors)))
         if not result.get("feasible", True):
             raise HTTPException(status_code=422,
                                 detail=f"Solve infeasible — nothing saved: {result.get('reason')}")
     meta = dict(title=req.title, status=req.status, notes=req.notes, start_date=req.start_date,
-                num_days=len(req.day_anchors), day_windows=[list(w) for w in win],
+                num_days=len(req.day_anchors), day_windows=[list(w) for w in win], day_modes=dm,
                 profile=req.profile, balance=req.balance, mode="route", base_lat=None, base_lon=None,
                 travel_buffer_pct=buffers[0], travel_buffer_min=buffers[1], stop_buffer_min=buffers[2])
     return meta, result, [a.model_dump() for a in req.day_anchors], [(r.city, r.id) for r in req.poi_refs]
@@ -643,16 +887,17 @@ def create_trip(req: TripCreate, db: Session = Depends(get_session)) -> dict:
         base_lon = c.base_lon if base_lon is None else base_lon
     win = _day_windows_min(req.day_windows, req.start, req.end, req.days)
     buffers = (req.travel_buffer_pct, req.travel_buffer_min, req.stop_buffer_min)
+    dm = _day_modes(req.day_modes, req.days)
     result = req.result
     if result is None:   # solve now — the server's plan is the source of truth
         result = _run(req.city, db, req.days, req.start, req.end, base_lat, base_lon,
-                      req.balance, req.time_limit, req.profile, req.locks, win, buffers,
+                      req.balance, req.time_limit, req.profile, req.locks, win, buffers, dm,
                       _day_keys(req.start_date, req.days))
         if not result.get("feasible", True):
             raise HTTPException(status_code=422,
                                 detail=f"Solve infeasible — nothing saved: {result.get('reason')}")
     meta = dict(title=req.title, status=req.status, notes=req.notes, start_date=req.start_date,
-                num_days=req.days, day_windows=[list(w) for w in win],
+                num_days=req.days, day_windows=[list(w) for w in win], day_modes=dm,
                 profile=req.profile, balance=req.balance,
                 mode="base", base_lat=base_lat, base_lon=base_lon,
                 travel_buffer_pct=buffers[0], travel_buffer_min=buffers[1], stop_buffer_min=buffers[2])
@@ -719,16 +964,17 @@ def update_trip(trip_id: int, req: TripCreate, db: Session = Depends(get_session
     base_lon = t.base_lon if req.base_lon is None else req.base_lon
     win = _day_windows_min(req.day_windows, req.start, req.end, req.days)
     buffers = (req.travel_buffer_pct, req.travel_buffer_min, req.stop_buffer_min)
+    dm = _day_modes(req.day_modes, req.days)
     result = req.result
     if result is None:
         result = _run(t.city_slug, db, req.days, req.start, req.end, base_lat, base_lon,
-                      req.balance, req.time_limit, req.profile, req.locks, win, buffers,
+                      req.balance, req.time_limit, req.profile, req.locks, win, buffers, dm,
                       _day_keys(req.start_date, req.days))
         if not result.get("feasible", True):
             raise HTTPException(status_code=422,
                                 detail=f"Solve infeasible — trip unchanged: {result.get('reason')}")
     meta = dict(title=req.title, status=req.status, notes=req.notes, start_date=req.start_date,
-                num_days=req.days, day_windows=[list(w) for w in win],
+                num_days=req.days, day_windows=[list(w) for w in win], day_modes=dm,
                 profile=req.profile, balance=req.balance,
                 mode="base", base_lat=base_lat, base_lon=base_lon,
                 travel_buffer_pct=buffers[0], travel_buffer_min=buffers[1], stop_buffer_min=buffers[2])
@@ -751,16 +997,17 @@ def reoptimize_trip(trip_id: int, time_limit: int = 3,
     s_hhmm = min_to_hhmm(win[0][0]) if win else "09:00"   # fallback start/end (unused when win set)
     e_hhmm = min_to_hhmm(win[0][1]) if win else "19:00"
     buffers = (t.travel_buffer_pct, t.travel_buffer_min, t.stop_buffer_min)   # HYL-72
+    dm = t.day_modes or None                                  # HYL-74: stored per-day modes
     keys = _day_keys(t.start_date, t.num_days)   # HYL-97: honor real weekdays when dated
     if t.mode == "route":
         rows = store.load_day_anchors(t.id, db)
         anchors = [((r.start_lat, r.start_lon, r.start_name), (r.end_lat, r.end_lon, r.end_name))
                    for r in rows]
         result = _run_route(store.load_trip_pool(t.id, db), anchors, s_hhmm, e_hhmm,
-                            t.balance, time_limit, t.profile, locks, win, buffers, keys)
+                            t.balance, time_limit, t.profile, locks, win, buffers, dm, keys)
     else:
         result = _run(t.city_slug, db, t.num_days, s_hhmm, e_hhmm, t.base_lat, t.base_lon,
-                      t.balance, time_limit, t.profile, locks, win, buffers, keys)
+                      t.balance, time_limit, t.profile, locks, win, buffers, dm, keys)
     if not result.get("feasible", True):
         raise HTTPException(status_code=422,
                             detail=f"Re-solve infeasible — trip unchanged: {result.get('reason')}")
@@ -980,6 +1227,9 @@ def replan_day(trip_id: int, req: ReplanDayRequest,
                     travel_buffer_pct=t.travel_buffer_pct,
                     travel_buffer_min=t.travel_buffer_min,
                     stop_buffer_min=t.stop_buffer_min,
+                    # HYL-74 tier 2: the tail travels on this day's own stored mode
+                    day_modes=([t.day_modes[req.day_index]]
+                               if t.day_modes and req.day_index < len(t.day_modes) else None),
                     day_hour_keys=[keys[req.day_index]] if keys else None)
     if not result.get("feasible", True):
         raise HTTPException(status_code=422,
@@ -1011,6 +1261,8 @@ def replan_day(trip_id: int, req: ReplanDayRequest,
         "buffer_min": (sum(d.get("buffer_in", 0) for d in done_dicts)
                        + solved_day["buffer_min"]),
         "return_hhmm": solved_day["return_hhmm"],
+        # HYL-74: the fresh tail's last leg decides the return mode (mixed days only)
+        **({"return_mode": solved_day["return_mode"]} if "return_mode" in solved_day else {}),
     }
     old_days[req.day_index] = merged_day
     dropped = [d for d in old_result.get("dropped", [])

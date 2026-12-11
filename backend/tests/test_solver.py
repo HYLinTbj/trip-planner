@@ -400,3 +400,116 @@ def test_no_buffer_when_raw_matrix_omitted():
     assert res["days"][0]["buffer_min"] == 0
     assert res["total_buffer_min"] == 0
     assert res["days"][0]["stops"][0]["buffer_in"] == 0
+
+
+# --- per-leg mode reporting (HYL-74 mixed profile) ----------------------------
+
+def _uniform_mode(n: int, mode: str) -> list[list[str]]:
+    return [[mode] * n for _ in range(n)]
+
+
+def test_mode_matrix_annotates_stops_and_return():
+    # Base trip with two POIs; a hand mode matrix marks every arc out of the base as
+    # transit and everything else as foot, so each leg's mode_in matches its arc.
+    pois = [make_poi(x, dwell_min=30) for x in ("a", "b")]
+    anchors, win, m = base_line(1, [1, 2])
+    n = len(m)
+    modes = _uniform_mode(n, "foot")
+    for j in range(n):                      # arcs leaving the start anchor (node 0)
+        modes[0][j] = "transit"
+    res = plan_trip(pois, m, anchors, win, time_limit_s=1, mode_matrix=modes)
+    assert res["feasible"] is True
+    day = res["days"][0]
+    assert day["stops"][0]["mode_in"] == "transit"     # base -> first stop
+    assert day["stops"][1]["mode_in"] == "foot"        # stop -> stop
+    assert day["return_mode"] == "foot"                # last stop -> end anchor
+
+
+def test_mode_keys_absent_without_mode_matrix():
+    # Single-mode profiles keep the exact existing response shape.
+    pois = [make_poi("a", dwell_min=30)]
+    anchors, win, m = base_line(1, [1])
+    res = plan_trip(pois, m, anchors, win, time_limit_s=1)
+    assert "mode_in" not in res["days"][0]["stops"][0]
+    assert "return_mode" not in res["days"][0]
+
+
+def test_mode_matrix_subset_survives_excluded_poi():
+    # Excluding a POI subsets the matrices; the mode matrix must stay aligned with the
+    # active nodes. POI 'b' (the middle column) is excluded; the arc into 'c' keeps the
+    # mode of its own (original) matrix cell, not b's.
+    pois = [make_poi(x, dwell_min=30) for x in ("a", "b", "c")]
+    anchors, win, m = base_line(1, [1, 2, 3])
+    n = len(m)
+    modes = _uniform_mode(n, "foot")
+    c_node = 2 + 2                       # 2 anchor nodes, then a, b, c -> c at index 4
+    for i in range(n):                   # every arc INTO 'c' is transit
+        modes[i][c_node] = "transit"
+    res = plan_trip(pois, m, anchors, win, time_limit_s=1, mode_matrix=modes,
+                    locks=[Lock(type="exclude", poi_id="b")])
+    assert res["feasible"] is True
+    by_id = {s["poi_id"]: s for d in res["days"] for s in d["stops"]}
+    assert set(by_id) == {"a", "c"}
+    assert by_id["c"]["mode_in"] == "transit"
+    assert by_id["a"]["mode_in"] == "foot"
+
+
+# --- per-day travel modes (HYL-74 tier 2: day_matrices) ------------------------
+
+def test_day_matrices_each_day_travels_on_its_own_matrix():
+    # Two days from one base; the same physical layout priced differently per day:
+    # day 0's matrix is the 1-D line, day 1's costs double. Force one POI to each day
+    # and check each day's reported travel uses its own matrix.
+    pois = [make_poi(x, dwell_min=30) for x in ("a", "b")]
+    anchors, win, m_fast = base_line(2, [1, 2])
+    m_slow = [[v * 2 for v in row] for row in m_fast]
+    entry = lambda mm: {"matrix_min": mm, "raw_matrix_min": None, "mode_matrix": None}
+    res = plan_trip(pois, None, anchors, win, time_limit_s=1,
+                    locks=[Lock(type="day", poi_id="a", day=0),
+                           Lock(type="day", poi_id="b", day=1)],
+                    day_matrices=[entry(m_fast), entry(m_slow)])
+    assert res["feasible"] is True
+    d0, d1 = res["days"]
+    assert {s["poi_id"] for s in d0["stops"]} == {"a"}
+    assert {s["poi_id"] for s in d1["stops"]} == {"b"}
+    assert d0["travel_min"] == 20            # base->a->base on the fast matrix (10+10)
+    assert d1["travel_min"] == 80            # base->b->base on the doubled matrix (40+40)
+
+
+def test_day_matrices_mode_keys_only_on_mixed_days():
+    pois = [make_poi(x, dwell_min=30) for x in ("a", "b")]
+    anchors, win, m = base_line(2, [1, 2])
+    modes = _uniform_mode(len(m), "transit")
+    plain = {"matrix_min": m, "raw_matrix_min": None, "mode_matrix": None}
+    mixed = {"matrix_min": m, "raw_matrix_min": None, "mode_matrix": modes}
+    res = plan_trip(pois, None, anchors, win, time_limit_s=1,
+                    locks=[Lock(type="day", poi_id="a", day=0),
+                           Lock(type="day", poi_id="b", day=1)],
+                    day_matrices=[plain, mixed])
+    d0, d1 = res["days"]
+    assert "mode_in" not in d0["stops"][0] and "return_mode" not in d0
+    assert d1["stops"][0]["mode_in"] == "transit" and d1["return_mode"] == "transit"
+
+
+def test_day_matrices_scalar_equivalence():
+    # A day_matrices list sharing one entry must reproduce the scalar call exactly
+    # (guards the AddDimension -> AddDimensionWithVehicleTransits swap).
+    pois = [make_poi(x, dwell_min=45) for x in ("a", "b", "c")]
+    anchors, win, m = base_line(2, [1, 3, 5])
+    scalar = plan_trip(pois, m, anchors, win, time_limit_s=1)
+    entry = {"matrix_min": m, "raw_matrix_min": None, "mode_matrix": None}
+    shared = plan_trip(pois, None, anchors, win, time_limit_s=1,
+                       day_matrices=[entry, entry])
+    assert shared == scalar
+
+
+def test_day_matrices_misaligned_length_raises():
+    pois = [make_poi("a", dwell_min=30)]
+    anchors, win, m = base_line(2, [1])
+    entry = {"matrix_min": m, "raw_matrix_min": None, "mode_matrix": None}
+    try:
+        plan_trip(pois, None, anchors, win, time_limit_s=1, day_matrices=[entry])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for misaligned day_matrices")
