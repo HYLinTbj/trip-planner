@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Trip Planner</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -166,19 +169,25 @@
         <div id="status" class="muted">Loading…</div>
       </details>
 
-      <details class="sec" open>
-        <summary>Itinerary</summary>
-        <p class="hint muted">Edit freely — move a stop, 🔒 lock it, ⏰ pin its time, ✕ remove it,
-          or ＋ pull a dropped POI back in — then hit <b>Re-optimize</b> to apply.</p>
-        <div id="timeline"></div>
-      </details>
-
       <details class="sec" id="sec-trips">
         <summary>Saved trips</summary>
         <div id="trips" class="trips muted">No trips yet.</div>
       </details>
     </aside>
-    <div id="map"></div>
+
+    <main id="plan">
+      <div class="plan-head">
+        <h2>Itinerary</h2>
+        <button id="map-toggle" class="secondary map-toggle" type="button" aria-controls="map-wrap" aria-expanded="true">Hide map</button>
+      </div>
+      <p class="hint muted">Edit freely — move a stop, 🔒 lock it, ⏰ pin its time, ✕ remove it,
+        or ＋ pull a dropped POI back in — then hit <b>Re-optimize</b> to apply.</p>
+      <div id="timeline"></div>
+    </main>
+
+    <div id="map-wrap">
+      <div id="map"></div>
+    </div>
   </div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>

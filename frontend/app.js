@@ -1,5 +1,7 @@
-const COLORS = ["#e6194B", "#3cb44b", "#4363d8", "#f58231", "#911eb4",
-  "#469990", "#9A6324", "#800000", "#808000", "#000075"];
+// Ordered, harmonious day sequence (a trip is a sequence) — medium-dark so the white
+// numbered markers stay legible. Replaces the old categorical neon palette (HYL-77).
+const COLORS = ["#16715B", "#2E7DA0", "#C25A3C", "#5B5FA6", "#9C4F86",
+  "#4E8E54", "#B5862A", "#3F8C99", "#8A5A9C", "#A2583E"];
 
 const map = L.map("map").setView([35.0116, 135.7681], 12);
 L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
@@ -18,6 +20,15 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const setStatus = (t, warn) => { $("status").textContent = ""; $("status").append(
   warn ? Object.assign(document.createElement("span"), { className: "warn", textContent: t }) : t); };
+
+// The map is reference, not the star — collapse it so the itinerary gets the width.
+// Leaflet must re-measure after the grid column resizes, hence invalidateSize().
+$("map-toggle").addEventListener("click", () => {
+  const collapsed = $("app").classList.toggle("map-collapsed");
+  $("map-toggle").textContent = collapsed ? "Show map" : "Hide map";
+  $("map-toggle").setAttribute("aria-expanded", String(!collapsed));
+  setTimeout(() => map.invalidateSize(), 280);
+});
 
 let locks = {};            // poi_id -> lock object (the user's accumulated decisions)
 let lastPlan = null;       // last *solved* plan, so edits can re-render without solving
@@ -48,11 +59,11 @@ function setBusy(on) {
 }
 
 function numIcon(n, color) {
-  return L.divIcon({ className: "", iconSize: [26, 26], iconAnchor: [13, 13],
+  return L.divIcon({ className: "", iconSize: [28, 28], iconAnchor: [14, 14],
     html: `<div class="num" style="background:${color}">${n}</div>` });
 }
 function baseIcon() {
-  return L.divIcon({ className: "", iconSize: [30, 30], iconAnchor: [15, 15],
+  return L.divIcon({ className: "", iconSize: [32, 32], iconAnchor: [16, 16],
     html: `<div class="base">⌂</div>` });
 }
 function poolIcon() {
