@@ -186,6 +186,35 @@ button:disabled { opacity: .55; cursor: default; filter: none; }
   font-weight: 700; font-size: 13px; display: flex; align-items: center; justify-content: center;
   border: 2px solid #fff; box-shadow: 0 1px 3px rgba(0,0,0,.4); }
 
+/* --- HYL-93/95: day-of companion (Today panel + progress styling) --- */
+#today { font-size: 13px; }
+.today-head { font-size: 12px; margin: 2px 0 6px; }
+.today-stop { padding: 6px 6px 7px; margin: 5px 0; border: 1px solid #eee; border-radius: 5px;
+  background: #fff; min-height: 44px; }             /* comfortable touch target */
+.today-stop .t { color: #3367d6; font-variant-numeric: tabular-nums; margin-right: 5px; }
+.today-stop .row button, .today-stop .nav { font-size: 12px; padding: 7px 10px; }
+.today-stop .nav { background: #eef0f5; color: #1a56db; border-radius: 3px; text-decoration: none; }
+.today-stop.done, .stop.done { opacity: 0.62; }
+.today-stop.done b, .stop.done b { text-decoration: line-through; text-decoration-thickness: 1px; }
+.today-stop.skipped b, .stop.skipped b { text-decoration: line-through; color: #999; }
+.nowline { display: flex; align-items: center; gap: 8px; color: #d93025; font-size: 11px;
+  font-weight: 600; margin: 7px 0; }
+.nowline::before, .nowline::after { content: ""; flex: 1; border-top: 2px solid #d93025; }
+.today-btns { margin-top: 8px; }
+.today-btns button { padding: 10px; }
+#sec-today > summary { color: #d93025; }
+.chip.today { background: #fde2e1; color: #d93025; font-weight: 700; }
+
+/* Phone layout (HYL-95): map on top, sidebar becomes the scrollable sheet below — enough
+   to run the Today panel in the field without a separate mobile app. */
+@media (max-width: 720px) {
+  #app { flex-direction: column; }
+  #map { height: 42vh; flex: none; order: 1; }
+  #side { width: 100%; flex: 1; min-height: 0; order: 2; border-right: 0;
+    border-top: 1px solid #ddd; padding: 10px; }
+  .today-stop .row button, .today-btns button { font-size: 13px; }
+}
+
 /* --- HYL-79: multi-city POI pool picker --- */
 .pool-pick { margin: 6px 0 8px; }
 .pool-pick-head { font-size: 11px; margin-bottom: 3px; }

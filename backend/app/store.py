@@ -131,12 +131,13 @@ def delete_city(slug: str, db: Session) -> bool:
 
 # --- Trips (saved itineraries: normalized stops + raw result snapshot) -------
 
-def _add_stops(trip: m.Trip, result: dict, db: Session) -> None:
+def _add_stops(trip: m.Trip, result: dict, db: Session) -> list[m.TripStop]:
     """Decompose a solved `_run` result into trip_stops rows (snapshotting the POI
     essentials, so the trip still renders if a library POI is edited/deleted)."""
+    rows = []
     for di, day in enumerate(result.get("days", [])):
         for si, s in enumerate(day.get("stops", [])):
-            db.add(m.TripStop(
+            rows.append(m.TripStop(
                 trip_id=trip.id, day_index=di, seq=si,
                 poi_id=s.get("poi_id"), name=s.get("name", ""),
                 lat=s.get("lat", 0.0), lon=s.get("lon", 0.0),
@@ -145,6 +146,8 @@ def _add_stops(trip: m.Trip, result: dict, db: Session) -> None:
                 departure_min=int(s.get("departure", 0)),
                 travel_in_min=int(s.get("travel_in", 0)),
             ))
+            db.add(rows[-1])
+    return rows
 
 
 def save_trip(city: str, meta: dict, locks: list, result: dict, db: Session,
@@ -234,15 +237,53 @@ def update_trip(trip: m.Trip, meta: dict, locks: list, result: dict, db: Session
 
 
 def replace_trip_result(trip: m.Trip, result: dict, db: Session) -> m.Trip:
-    """Swap in a fresh solve (re-optimize): replace the stops + result snapshot."""
+    """Swap in a fresh solve (re-optimize): replace the stops + result snapshot.
+    Day-of progress (HYL-93) survives the re-solve: done/skipped statuses are carried
+    over by poi_id (unique per solved trip; city-qualified in route mode), so marking
+    a stop and then re-optimizing doesn't reset the trip's history — even if the
+    re-solve moves the stop to a different day."""
+    carried = {s.poi_id: s.status for s in trip_stops(trip.id, db)
+               if s.status != "planned" and s.poi_id}
     db.execute(delete(m.TripStop).where(m.TripStop.trip_id == trip.id))
     trip.result = result
     trip.total_travel_min = result.get("total_travel_min")
     trip.feasible = bool(result.get("feasible", True))
-    _add_stops(trip, result, db)
+    for s in _add_stops(trip, result, db):
+        if s.poi_id in carried:
+            s.status = carried[s.poi_id]
     db.commit()
     db.refresh(trip)
     return trip
+
+
+def apply_day_replan(trip: m.Trip, day_index: int, result: dict, locks: list,
+                     day_rows: list[dict], db: Session) -> m.Trip:
+    """HYL-94: swap in a mid-day replan for ONE day. Replaces that day's stop rows with
+    `day_rows` (the kept done-history first, then the freshly solved tail — each a dict of
+    TripStop fields incl. `status`), plus the caller-rebuilt `result`/`locks` snapshots.
+    Every other day's rows are untouched — this is deliberately not a full re-solve."""
+    db.execute(delete(m.TripStop).where(m.TripStop.trip_id == trip.id,
+                                        m.TripStop.day_index == day_index))
+    for si, r in enumerate(day_rows):
+        db.add(m.TripStop(trip_id=trip.id, day_index=day_index, seq=si, **r))
+    trip.result = result
+    trip.locks = locks
+    trip.total_travel_min = result.get("total_travel_min")
+    trip.feasible = bool(result.get("feasible", True))
+    db.commit()
+    db.refresh(trip)
+    return trip
+
+
+def set_stop_status(trip_id: int, day_index: int, seq: int, status: str,
+                    db: Session) -> m.TripStop | None:
+    """Mark one visit's day-of progress (HYL-93); returns None if no such stop."""
+    stop = db.get(m.TripStop, {"trip_id": trip_id, "day_index": day_index, "seq": seq})
+    if stop is None:
+        return None
+    stop.status = status
+    db.commit()
+    return stop
 
 
 def delete_trip(trip_id: int, db: Session) -> bool:

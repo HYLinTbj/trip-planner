@@ -133,6 +133,11 @@ class TripStop(Base):
     arrival_min: Mapped[int] = mapped_column(Integer)     # minutes from midnight
     departure_min: Mapped[int] = mapped_column(Integer)
     travel_in_min: Mapped[int] = mapped_column(Integer)   # leg from previous stop/base
+    # HYL-93 day-of progress: planned | done | skipped. Distinct from POI.status —
+    # this is a fact about the visit on THIS trip, not about the library place.
+    status: Mapped[str] = mapped_column(
+        String, default="planned", server_default=text("'planned'"), nullable=False
+    )
 
 
 class MatrixCache(Base):

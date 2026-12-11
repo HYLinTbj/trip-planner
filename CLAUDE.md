@@ -229,6 +229,34 @@ can't collide — route-mode stops/dropped and locks all speak that qualified id
 plus `add_trip_poi`/`set_trip_pois`/`reoptimize_trip`. The frontend "Saved trips" panel loads
 a trip back into the live planner (base or route — restoring controls, anchors, and locks).
 
+### Trip companion (day-of execution — HYL-93/94/95/97/98)
+The app also follows the traveler *during* a dated trip. Every clock/date is **naive
+device-local** (the phone's clock is the truth; nothing is timezone-converted — a stored
+09:00 means 09:00 wherever the trip happens). The pieces:
+- **Per-stop progress** (HYL-93): `trip_stops.status` ∈ `planned | done | skipped`, set via
+  `PATCH /trips/{id}/stops/{day_index}/{seq}` (MCP `mark_stop`). Distinct from the dead
+  `POI.status` — progress is a fact about the visit on *this* trip. Statuses survive a full
+  `/reoptimize` (carried by `poi_id` in `store.replace_trip_result`).
+- **Mid-day replan** (HYL-94): `POST /trips/{id}/replan-day` (MCP `replan_day`) re-solves the
+  REST of one day from `{now, lat?, lon?}` — done stops stay as fixed history, skipped stops
+  become persisted `exclude` locks, and only that day's rows/result are swapped
+  (`store.apply_day_replan`). It's a plain 1-day `_solve` (current position = start anchor,
+  window `now → day_end`, stored HYL-72 buffers); the solver needed no changes. Position
+  fallback: client coords → last done stop → day start anchor; a pinned stop whose time
+  already passed is an actionable 422. `/reoptimize` stays the *planning* op — it rebuilds
+  every day from stored params and discards a mid-day reflow (statuses survive).
+- **Today panel** (HYL-95, frontend): appears when a *loaded saved trip's* dates include the
+  device-local today — done/skip buttons, a now-line, per-stop Google Maps handoff links,
+  Leaflet locate-me, "Replan from here" (geolocation, graceful no-coords fallback). It hides
+  whenever the on-screen plan isn't the saved state (day/seq must address saved rows).
+  `@media (max-width: 720px)` stacks map-over-sidebar for phone use.
+- **Weekday hours** (HYL-97): `plan_trip(day_hour_keys=…)` resolves each POI's hours per day:
+  `hours[key]` → `hours["default"]` → *closed that day* when the dict is weekday-curated
+  (omit a key to say "closed Mondays"). Dated trips derive keys from `start_date`; undated
+  solves pass None and keep the old default-entry behavior exactly.
+- **ICS export** (HYL-98): `GET /trips/{id}/ics` — floating local-time VEVENTs, skipped stops
+  omitted; 422 until the trip has a `start_date`.
+
 ### Frontend (`frontend/app.js`)
 Single-file vanilla JS + Leaflet, no build step (compose mounts it read-only for live
 edits). Edits are staged **locally** as locks and only sent to the server on

@@ -288,7 +288,7 @@ async function request(useLocks) {
 }
 
 // A fresh plan is a new unsaved draft (it discards the loaded trip + its locks).
-const freshPlan = () => { locks = {}; touched.clear(); currentTrip = null; renderTripHeader(); request(false); };  // "Plan (fresh)"
+const freshPlan = () => { locks = {}; touched.clear(); currentTrip = null; renderTripHeader(); updateTodayMode(); request(false); };  // "Plan (fresh)"
 const reoptimize = () => request(true);                                    // "Re-optimize"
 
 // --- edits: stage locally, badge, and mark pending — NO solve ---
@@ -415,6 +415,11 @@ function render(p) {
   touched.clear();
   updatePending();
   drawPool();
+  // Every plan change flows through here, so this is the one place that keeps the Today
+  // panel honest: a local Re-optimize renders an unsaved plan (no id) and the panel must
+  // HIDE — its done/skip buttons address saved rows by day/seq and would otherwise write
+  // to (and snap the view back to) stale server state.
+  updateTodayMode();
   if (showRoutes && !lastGeometry) ensureGeometry();   // HYL-70: fetch real geometry, then re-render
 }
 
@@ -517,8 +522,14 @@ function renderTimeline(p) {
     const rt = p.retiming && p.retiming.days && p.retiming.days[di];   // HYL-73: live solves only
     const from = routed ? esc(day.start.name || "start") : "base";
     const to = routed ? esc(day.end.name || "end") : "base";
-    const modeChip = day.mode ? ` <span class="muted">· by ${DAY_MODE_LABELS[day.mode] || esc(day.mode)}</span>` : "";
-    const head = (routed ? `Day ${di + 1} <span class="muted">· ${from} → ${to}</span>` : `Day ${di + 1}`) + modeChip;
+    // Real calendar date next to the ordinal once the trip is dated — from the saved
+    // payload (day.date) or, on an unsaved plan, the header's start-date input.
+    const iso = day.date || addDaysISO(val("trip-date"), di);
+    const when = iso ? ` <span class="muted">· ${fmtDate(iso)}</span>` : "";
+    const modeChip = day.mode ? ` <span class="muted">· by ${DAY_MODE_LABELS[day.mode] || esc(day.mode)}</span>` : "";   // HYL-74 tier 2
+    const head = (routed
+      ? `Day ${di + 1}${when} <span class="muted">· ${from} → ${to}</span>`
+      : `Day ${di + 1}${when}`) + modeChip;
     h += `<div class="day"><h3><span class="dot" style="background:${color}"></span>${head}</h3>`;
     if (!day.stops.length) {
       h += routed
@@ -539,8 +550,12 @@ function renderTimeline(p) {
       else if (pinned) badge = `<span class="badge lock">📌 ${lk.time}</span>`;
       else if (movePending) badge = `<span class="badge move">→ Day ${lk.day + 1}</span>`;
       else if (lockedHere) badge = `<span class="badge lock">🔒 locked</span>`;
+      // HYL-93: day-of progress from a loaded saved trip (fresh unsolved plans carry none)
+      const st = s.status || "planned";
+      if (st === "done") badge += `<span class="badge add">✓ done</span>`;
+      else if (st === "skipped") badge += `<span class="badge remove">skipped</span>`;
       const legMode = s.mode_in ? ` ${modeWords(s.mode_in).verb}` : "";   // HYL-74: this leg's real mode
-      h += `<div class="stop ${lockedHere || pinned ? "locked" : ""} ${movePending || removePending ? "pending" : ""}">` +
+      h += `<div class="stop ${st !== "planned" ? st : ""} ${lockedHere || pinned ? "locked" : ""} ${movePending || removePending ? "pending" : ""}">` +
         `<span class="t">${s.arrival_hhmm}</span>${retimeTag(rt && rt.stops && rt.stops[si])}<b>${si + 1}. ${esc(s.name)}</b>${badge}` +
         `<div class="row">` +
         `<select onchange="moveStop('${s.poi_id}', +this.value)">${dayOptions(days, sel)}</select>` +
@@ -1028,6 +1043,10 @@ function renderTripHeader() {
   $("trip-date").value = (t && t.start_date) ? t.start_date : "";
   $("trip-tag").textContent = t ? `Saved trip · #${t.id}` : "Unsaved draft";
   $("trip-saveas").hidden = !t;
+  const ics = $("trip-ics");   // HYL-98: calendar export needs a saved, dated trip
+  const dated = !!(t && t.start_date);
+  ics.hidden = !dated;
+  if (dated) ics.href = `/trips/${t.id}/ics`;
 }
 
 async function loadTrips() {
@@ -1039,7 +1058,7 @@ async function loadTrips() {
   box.className = "trips";
   box.innerHTML = trips.map((t) => `
     <div class="trip-row ${currentTrip && currentTrip.id === t.id ? "active" : ""}">
-      <div class="trip-row-main"><b>${esc(t.title)}</b><span class="chip ${esc(t.status)}">${esc(t.status)}</span></div>
+      <div class="trip-row-main"><b>${esc(t.title)}</b>${todayDayIndex(t) !== null ? '<span class="chip today">today</span>' : ""}<span class="chip ${esc(t.status)}">${esc(t.status)}</span></div>
       <div class="trip-row-sub muted">${t.start_date ? esc(t.start_date) + " · " : ""}${t.mode === "route" ? "🚗 " : ""}${t.num_days}d · ${esc(t.profile)} · ${t.stops} stops</div>
       <div class="row">
         <button onclick="loadTrip(${t.id})">Load</button>
@@ -1090,6 +1109,8 @@ async function saveCurrent(forceNew) {
     const t = await res.json();
     currentTrip = { id: t.id, title: t.title, status: t.status, start_date: t.start_date, notes: t.notes };
     renderTripHeader();
+    render(t);            // re-render from the saved payload: the on-screen plan is the
+                          // saved state again, so the Today panel can (re)surface
     await loadTrips();
     setStatus(`Saved “${t.title}”.`);
   } catch (e) { setStatus("Network error while saving.", true); }
@@ -1158,7 +1179,8 @@ window.loadTrip = async (id) => {
   touched.clear();
   currentTrip = { id: t.id, title: t.title, status: t.status, start_date: t.start_date, notes: t.notes };
   renderTripHeader();
-  render(t);            // the GET /trips/{id} payload matches render()'s plan shape
+  render(t);            // the GET /trips/{id} payload matches render()'s plan shape —
+                        // and render() surfaces the Today panel when the trip is underway
   loadTrips();          // refresh the active highlight
 };
 
@@ -1169,6 +1191,180 @@ window.deleteTrip = async (id) => {
     if (currentTrip && currentTrip.id === id) { currentTrip = null; renderTripHeader(); }
     loadTrips(); setStatus("Trip deleted.");
   }
+};
+
+// ===== Trip companion (HYL-93/94/95): follow the plan while ON the trip ========
+// All clock/date reads are DEVICE-LOCAL by construction — the same naive local-time
+// convention every stored HH:MM uses. The panel only appears for a loaded saved trip
+// whose dates include today; it drives the saved rows (done/skip) and the mid-day
+// replan endpoint, so it hides whenever the view isn't the saved state (e.g. after
+// a local Re-optimize, until the trip is saved again).
+const pad2 = (n) => String(n).padStart(2, "0");
+const nowHHMM = () => { const d = new Date(); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
+// Parse "YYYY-MM-DD" at LOCAL midnight — new Date("YYYY-MM-DD") is UTC and lands on
+// the previous day everywhere west of Greenwich.
+function localDate(iso) {
+  if (!iso) return null;
+  const [y, m, d] = String(iso).split("-").map(Number);
+  return (y && m && d) ? new Date(y, m - 1, d) : null;
+}
+function addDaysISO(iso, i) {
+  const d = localDate(iso);
+  if (!d) return null;
+  d.setDate(d.getDate() + i);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+const WD = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MO = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const fmtDate = (iso) => { const d = localDate(iso); return d ? `${WD[d.getDay()]} ${MO[d.getMonth()]} ${d.getDate()}` : ""; };
+
+// Which 0-based day of a dated trip is "today" — null when undated, completed, or out of range.
+function todayDayIndex(t) {
+  if (!t || !t.start_date || t.status === "completed") return null;
+  const start = localDate(t.start_date);
+  if (!start) return null;
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const i = Math.round((today - start) / 86400000);
+  return (i >= 0 && i < (t.num_days || 0)) ? i : null;
+}
+
+// The Today panel's subject: the loaded trip's active day, but only while the plan on
+// screen IS the saved trip (day/seq must address the saved rows).
+function todayInfo() {
+  if (!currentTrip || !lastPlan || lastPlan.id !== currentTrip.id) return null;
+  const di = todayDayIndex({ ...currentTrip, num_days: lastPlan.days.length });
+  return di === null ? null : { di, day: lastPlan.days[di] };
+}
+
+let todayTimer = null;   // one minute-tick keeps the now-line honest while the panel is up
+function updateTodayMode() {
+  const sec = $("sec-today");
+  if (!sec) return;
+  const info = todayInfo();
+  if (!info) {
+    sec.hidden = true; $("today").innerHTML = "";
+    if (todayTimer) { clearInterval(todayTimer); todayTimer = null; }
+    return;
+  }
+  sec.hidden = false;
+  renderToday(info);
+  if (!todayTimer) todayTimer = setInterval(() => {
+    const i = todayInfo();
+    if (i && !$("sec-today").hidden) renderToday(i);
+  }, 60000);
+}
+
+// Hand a stop to a real navigator — universal Google Maps URL, no API key needed.
+const GMAPS_MODE = { foot: "walking", car: "driving", bicycle: "bicycling", transit: "transit" };
+const gmapsUrl = (lat, lon, profile) =>
+  `https://www.google.com/maps/dir/?api=1&destination=${lat},${lon}` +
+  `&travelmode=${GMAPS_MODE[profile] || "driving"}`;
+
+function renderToday({ di, day }) {
+  const now = nowHHMM();
+  const date = day.date ? ` · ${fmtDate(day.date)}` : "";
+  let h = `<div class="today-head muted">Day ${di + 1}${date} · now ${now}</div>`;
+  let nowline = false;
+  day.stops.forEach((s, si) => {
+    const st = s.status || "planned";
+    if (!nowline && st === "planned" && s.arrival_hhmm >= now) {
+      h += `<div class="nowline">now · ${now}</div>`; nowline = true;
+    }
+    h += `<div class="today-stop ${st}">` +
+      `<span class="t">${s.arrival_hhmm}</span><b>${esc(s.name)}</b>` +
+      (st === "skipped" ? ` <span class="badge remove">skipped</span>` : "") +
+      `<div class="row">` +
+      `<button onclick="setStopStatus(${di}, ${si}, '${st === "done" ? "planned" : "done"}')">` +
+      `${st === "done" ? "↺ undo" : "✓ done"}</button>` +
+      `<button onclick="setStopStatus(${di}, ${si}, '${st === "skipped" ? "planned" : "skipped"}')">` +
+      `${st === "skipped" ? "↺ keep" : "skip"}</button>` +
+      `<a class="nav" target="_blank" rel="noopener" href="${gmapsUrl(s.lat, s.lon, lastPlan.profile)}">🧭 Navigate</a>` +
+      `<span class="muted">${s.dwell}m</span>` +
+      `</div></div>`;
+  });
+  if (!day.stops.length) h += `<div class="muted">(no stops today)</div>`;
+  h += `<div class="btns today-btns">` +
+    `<button type="button" class="secondary" onclick="locateMe()">📍 Locate me</button>` +
+    `<button type="button" onclick="replanFromHere()">🚨 Replan from here</button></div>` +
+    `<p class="hint muted">Running late or lingering? Mark stops ✓ done / skip as you go, then
+     replan the rest of today from where you are. Other days stay untouched.</p>`;
+  $("today").innerHTML = h;
+}
+
+// Mark a saved stop done / skipped / planned; the server answers with the whole trip.
+window.setStopStatus = async (di, seq, status) => {
+  if (!currentTrip) return;
+  let res;
+  try {
+    res = await fetch(`/trips/${currentTrip.id}/stops/${di}/${seq}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status }),
+    });
+  } catch (e) { setStatus("Network error while updating the stop.", true); return; }
+  if (!res.ok) { setStatus(`Couldn't update stop: ${res.status}`, true); return; }
+  const t = await res.json();
+  const pending = new Set(touched);          // keep staged edits' badge across the re-render
+  render(t);                                 // render() refreshes the Today panel itself
+  pending.forEach((x) => touched.add(x));
+  updatePending();
+};
+
+let meLayer = null;   // the "you are here" dot
+function locateMe() { map.locate({ setView: true, maxZoom: 16 }); }
+window.locateMe = locateMe;
+map.on("locationfound", (e) => {
+  if (!meLayer) meLayer = L.layerGroup().addTo(map);
+  meLayer.clearLayers();
+  L.circleMarker(e.latlng, { radius: 8, color: "#fff", weight: 2, fillColor: "#1a73e8",
+    fillOpacity: 1 }).addTo(meLayer).bindPopup("You are here");
+});
+map.on("locationerror", () =>
+  setStatus("Couldn't get your location — allow location access (needs HTTPS or localhost).", true));
+
+// HYL-94: mark-as-you-go, then re-solve the REST of today from the device's position.
+// No position (denied/unavailable) still works: the server falls back to the last done
+// stop, then the day's start anchor.
+window.replanFromHere = async () => {
+  const info = todayInfo();
+  if (!info) return;
+  setStatus("Getting your location…");
+  // Race a hard timer: an unanswered permission prompt fires NEITHER callback (the
+  // geolocation `timeout` only starts once permission is granted), and the replan
+  // must degrade to the no-coords fallback rather than hang.
+  const pos = await Promise.race([
+    new Promise((resolve) => {
+      if (!navigator.geolocation) return resolve(null);
+      navigator.geolocation.getCurrentPosition(
+        (p) => resolve({ lat: p.coords.latitude, lon: p.coords.longitude }),
+        () => resolve(null), { timeout: 8000, maximumAge: 60000 });
+    }),
+    new Promise((resolve) => setTimeout(() => resolve(null), 10000)),
+  ]);
+  setStatus(pos ? "Replanning the rest of today from your location…"
+                : "No location — replanning from your last done stop…", true);
+  setBusy(true);
+  try {
+    let res;
+    try {
+      res = await fetch(`/trips/${currentTrip.id}/replan-day`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ day_index: info.di, now: nowHHMM(), ...(pos || {}) }),
+      });
+    } catch (e) { setStatus("Network error while replanning.", true); return; }
+    if (!res.ok) {   // 422 details are written to be user-actionable (e.g. a passed pin)
+      let msg = await res.text();
+      try { msg = JSON.parse(msg).detail || msg; } catch (e) { /* raw text */ }
+      setStatus(`⚠ ${msg}`, true);
+      return;
+    }
+    const t = await res.json();
+    locks = {}; (t.locks || []).forEach((l) => { locks[l.poi_id] = l; });   // skips became excludes
+    touched.clear();
+    render(t);                               // render() refreshes the Today panel itself
+    const dropped = (t.dropped || []).length;
+    setStatus(`Rest of day ${info.di + 1} replanned` +
+      (dropped ? ` — ${dropped} didn't fit (see Dropped)` : "") + ".");
+  } finally { setBusy(false); }
 };
 
 // PATCH a metadata field on the loaded saved trip (status / start_date / title).
@@ -1182,7 +1378,9 @@ async function patchTrip(fields) {
     if (!res.ok) return;
     const t = await res.json();
     currentTrip = { id: t.id, title: t.title, status: t.status, start_date: t.start_date, notes: t.notes };
+    renderTripHeader();     // keep the .ics link in step with the date
     loadTrips();
+    updateTodayMode();      // a date/status change can start or end "today"
   } catch (e) { /* non-fatal */ }
 }
 
