@@ -5,13 +5,13 @@ description: "Use when Claude Code works unattended on the Trip Planner repo (HY
 
 # Trip Planner autopilot
 
-Antigravity builds every Trip Planner issue and opens the PR. You review the risky PRs and take over the ones Antigravity hands off. The owner merges. One run is at most one PR's worth of work. Never start a new issue, never push to someone else's risky PR, never merge.
+A separate Claude Code builder session builds every Trip Planner issue and opens the PR (`.claude/skills/trip-planner-builder/SKILL.md`); you never share notes with it. You review every PR and take over the ones the builder hands off. The owner merges, and on important (`risky`) PRs does a high-level review from the builder's explainer first. One run is at most one PR's worth of work. Never start a new issue, never push to someone else's risky PR, never merge.
 
 ## When runs start
 
 Runs start on GitHub pull request events: a push to a PR, or a label added to one. If a GitHub event started the run, look at that event's PR first. Take it if it fits section 2's list; otherwise go down the list as usual.
 
-You, Antigravity and the owner all post to GitHub as the same account, so mark your own posts:
+You, the builder and the owner all post to GitHub as the same account, so mark your own posts:
 
 - End every review and comment you post with `<!-- trip-planner-autopilot -->` on its own line. Your reviews are the ones whose body holds the marker.
 - **Working note.** Before you work on a PR, post a comment saying "Claude is reviewing <short sha>." (or "taking over"), ending with `<!-- trip-planner-autopilot:working <head sha> -->`. Skip any PR that has a working note under 2 hours old with none of your reviews after it: another run has it. Delete your note (`gh api -X DELETE repos/HYLinTbj/trip-planner/issues/comments/<id>`) once your review or handoff report is posted, or if you stop early.
@@ -57,8 +57,9 @@ Go down this list and take the first PR that fits. If none does, stop and reply 
 2. **A `handoff` PR.** Take it over (section 4).
 3. **A `risky` PR** that has no review from you on its current head commit and is ready for one (see Re-review in section 3). Review it (section 3).
 4. **An unlabelled PR that is risky** by the list below. Add the `risky` label, comment one line saying which item on the list it meets, and review it (section 3).
+5. **Any other non-draft PR** with no review from you on its current head. Review it (section 3): every Trip Planner PR gets your review, routine ones included.
 
-Leave alone: PRs labelled neither, if they don't meet the list (the owner merges them on passing checks), drafts not labelled `handoff`, and PRs where your last review is waiting on the owner (section 7's Ask).
+Leave alone: drafts not labelled `handoff`, and PRs where your last review is waiting on the owner (section 7's Ask).
 
 ### What counts as risky
 
@@ -71,7 +72,7 @@ If the repo's AGENTS.md has a "What counts as risky" section, use that list. Oth
 - Adds a dependency or changes a version in `backend/requirements*.txt`.
 - Changes more than 400 lines, not counting tests and generated files.
 
-## 3. Review a risky PR
+## 3. Review a PR
 
 1. Read the Linear issue (its ID is in the PR title), its comments, its parent, its milestone description, and the matching part of the design doc. Turn its Done-when or acceptance list into checks.
 2. Check out the head and run the full checks (see Running the checks). A failing check is a finding.
@@ -80,7 +81,7 @@ If the repo's AGENTS.md has a "What counts as risky" section, use that list. Oth
 5. Post one review (see GitHub above) on the head commit. First line: **Verdict: ready to merge** or **Verdict: changes needed** (or **Verdict: waiting on the owner** for section 7's Ask, or when pytest couldn't run). Then the reported findings, most severe first, each with file and line, what goes wrong, and a concrete failing case. Then "Checks: <commands and results>" and "Done-when: <each item met or not>". End with the marker line. Skip style the repo doesn't ask for.
 6. Don't push to the PR. The builder fixes. Post the "Review rounds" comment and the Linear comment (section 8), and stop.
 
-**Re-review.** Antigravity watches your reviews and answers them: it replies to your findings, then pushes its fixes. A PR is ready for a re-review when its head commit differs from the commit of your last review and a comment that isn't yours has been posted since that review. New commits with no reply yet mean the builder is still working: skip the PR this run. Its next push, or the nightly run, brings it back.
+**Re-review.** The builder watches your reviews and answers them: it replies to your findings, then pushes its fixes. A PR is ready for a re-review when its head commit differs from the commit of your last review and a comment that isn't yours has been posted since that review. New commits with no reply yet mean the builder is still working: skip the PR this run. Its next push brings it back.
 
 For a re-review, run one round on the new head, then go through every finding you reported:
 
@@ -89,6 +90,10 @@ For a re-review, run one round on the new head, then go through every finding yo
 - **Not answered:** keep it open.
 
 Post a new review the same way. Hand the PR to the owner, with "Verdict: waiting on the owner" and what is left, when the same finding has been disputed in two of your reviews, or after your third review of the PR with findings still open. Then stop reviewing it until the owner comments.
+
+### The explainer on important PRs
+
+A `risky` PR is an important one: the owner reads the builder's explainer (a PR comment headed "For your review") and does a high-level review before merging. Check it as part of your review. If it is missing, or a diagram, a before-and-after or a claim in it doesn't match the code at the head commit, that is a finding. Say in your verdict's first lines that the PR is important and that the owner's high-level review comes next, so "ready to merge" reads as "ready for the owner's look".
 
 ### Safety rules (the PR must not break these)
 
@@ -113,7 +118,7 @@ Post a new review the same way. Hand the PR to the owner, with "Verdict: waiting
 
 ## 5. What you never do
 
-- Start a new Linear issue, even one in Todo. Antigravity builds those.
+- Start a new Linear issue, even one in Todo. The builder session builds those.
 - Push to a risky PR that isn't a handoff.
 - Merge, push to main, or force-push to main.
 - Mark a Linear issue Done; the merge does that.

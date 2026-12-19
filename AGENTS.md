@@ -1,11 +1,13 @@
 # AGENTS.md
 
-Shared instructions for every coding agent in this repo. Two agents work here, each with one job. Your job depends on the tool you are running in, not the model behind it.
+Shared instructions for every coding agent in this repo. Claude Code does both jobs here, in separate sessions that never share notes: a builder session and a reviewer session. Your job depends on how your session was started.
 
-| Tool | Job | Skill |
+| Session | Job | Skill |
 |---|---|---|
-| Antigravity (CLI or IDE) | Builder: implements each issue the owner asks for (or picks the next eligible issue autonomously) and opens the pull request. | `.agents/skills/trip-planner-builder/SKILL.md` |
-| Claude Code | Reviewer: reviews `risky` pull requests and takes over `handoff` pull requests. | `.claude/skills/trip-planner-autopilot/SKILL.md` |
+| Builder (the weekday scheduled task, or the owner asking to build an issue) | Picks the next eligible issue, agrees the approach for harder work, builds it, opens the pull request, writes the explainer for important PRs, and answers reviews. | `.claude/skills/trip-planner-builder/SKILL.md` |
+| Reviewer (started by a pull request event, or the owner asking for a review) | Reviews every pull request independently and takes over `handoff` pull requests. | `.claude/skills/trip-planner-autopilot/SKILL.md` |
+
+The owner is the second pair of eyes on important PRs (the `risky` list below): they read the builder's explainer and do a high-level review before merging. The owner merges every PR.
 
 Code conventions, architecture, commands and the design invariants stay in `CLAUDE.md`, which wins over this file and the agent skills on any conflict.
 
@@ -15,6 +17,7 @@ Code conventions, architecture, commands and the design invariants stay in `CLAU
 |---|---|
 | Install (once per clone) | `python3 -m venv .venv && .venv/bin/pip install -r backend/requirements.txt -r backend/requirements-dev.txt` |
 | Full checks | `.venv/bin/pytest -q`; `PYTHONPATH=backend .venv/bin/python -c "from app import main, store"`; `.venv/bin/alembic heads` (exactly one head); `node --check frontend/app.js` (or `docker run --rm -v "$PWD/frontend":/f:ro node:20-alpine node --check /f/app.js`) |
+| Recorded trips | `backend/tests/fixtures/recorded/`: travel-time matrices and opening hours captured once from the owner's engines for trips to public places. Tests that need real map data load these instead of calling an engine. |
 | Run dev locally | Only when an issue needs a live check: a throwaway Postgres (for example `docker run --rm -d -p 127.0.0.1:5442:5432 -e POSTGRES_PASSWORD=dev postgres:16-alpine`) with `DATABASE_URL` pointing at it, and `uvicorn --app-dir backend app.main:app --port 8010`. Never the owner's stack (see the rules below). |
 | Default branch | `main` |
 | Issue tracker | Linear, team `"HY Lin Team"` (`HYL-###`), project `"Trip Planner"` (`P-HYL-4`) |
@@ -43,6 +46,8 @@ Normal builder PRs use these five headings, in order:
 - **Risk**: `risky` or `routine`, and which item on the list below it meets if `risky`.
 - **Self-review**: summary of the pre-PR self-review and decisions.
 
+Important PRs (the `risky` list below) also get an explainer comment for the owner's high-level review, as the builder skill describes.
+
 Don't use the heading `"Review rounds"` in a PR body; that heading is reserved for Claude Code's review comment.
 
 Handoff PRs (labelled `handoff`) use these four headings instead:
@@ -65,4 +70,4 @@ A PR is risky if it does any of these:
 - Changes more than 400 lines, not counting tests and generated files.
 - Changes anything under `.claude/` or `.agents/`, or CLAUDE.md or AGENTS.md.
 
-Risky PRs get the `risky` label in the same command that opens the PR and wait for Claude Code. Routine PRs go ahead on passing checks.
+Risky PRs are the important ones. They get the `risky` label in the same command that opens the PR, an explainer for the owner, Claude Code's review, and the owner's high-level review before merge. Routine PRs get Claude Code's review and go ahead once it says ready to merge.
