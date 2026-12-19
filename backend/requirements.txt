@@ -7,7 +7,7 @@ pydantic>=2.6
 ortools>=9.10
 
 # MCP server (step 5 phase 2): expose the planner as tools for external AI clients
-mcp>=1.2
+mcp>=1.2,<2  # 2.x renamed FastMCP; mcp_server.py needs 1.x (HYL-388)
 
 # Database (scale-up phase 1): durable storage for cities/POIs/plans via Postgres
 sqlalchemy>=2.0
