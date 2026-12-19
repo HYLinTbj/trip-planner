@@ -48,10 +48,10 @@ def create_place(name: str | None = None, lat: float | None = None,
                  lon: float | None = None, query: str | None = None) -> dict:
     """Set any place as a trip base so you can plan there. GROUND it first — pass
     `lat`/`lon` from `search_places`, OR pass a `query` and this tool geocodes it
-    (never invent coordinates). Resolves the place's US region and creates (or reuses)
+    (never invent coordinates). Resolves the place's region and creates (or reuses)
     a place with its own POI library; returns {slug, label, base, region}. Then call
-    add_poi(city=slug) and plan_trip(city=slug). Errors if the place is outside the
-    contiguous-US coverage (Alaska, Hawaii, and non-US aren't routable yet)."""
+    add_poi(city=slug) and plan_trip(city=slug). Errors if the place is outside coverage —
+    the contiguous US and Canada (Alaska, Hawaii, and other countries aren't routable yet)."""
     try:
         if lat is None or lon is None:
             if not query:
@@ -64,8 +64,8 @@ def create_place(name: str | None = None, lat: float | None = None,
             return {"error": "A place name is required."}
         region = places.region_for_point(lat, lon)
         if region is None:
-            return {"error": "Outside supported coverage — contiguous US only "
-                             "(Alaska, Hawaii, and non-US aren't routable yet)."}
+            return {"error": "Outside supported coverage — the contiguous US and Canada "
+                             "(Alaska, Hawaii, and other countries aren't routable yet)."}
         with SessionLocal() as db:
             c = store.add_city(name, lat, lon, region, db)
             return {"slug": c.slug, "label": c.label, "region": c.region,

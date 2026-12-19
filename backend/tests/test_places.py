@@ -32,6 +32,22 @@ def test_region_for_state_junk():
         assert region_for_state(v) is None
 
 
+def test_region_for_state_canada_provinces():
+    # Every Canadian province maps to the single `canada` region (ISO code, bare code, name).
+    assert region_for_state("CA-ON") == "canada"          # ISO 3166-2
+    assert region_for_state("BC") == "canada"              # bare code
+    assert region_for_state("Ontario") == "canada"         # full name
+    assert region_for_state("British Columbia") == "canada"
+    assert region_for_state("Québec") == "canada"          # accented Nominatim spelling
+    assert region_for_state("quebec") == "canada"          # unaccented
+
+
+def test_region_for_state_canada_territories():
+    # Unlike US AK/HI, the territories ARE inside the whole-Canada extract -> supported.
+    for v in ("CA-YT", "CA-NT", "CA-NU", "Yukon", "Nunavut", "Northwest Territories"):
+        assert region_for_state(v) == "canada"
+
+
 def test_region_for_point_uses_iso_code(monkeypatch):
     monkeypatch.setattr(places.geocode, "reverse",
                         lambda lat, lon, detail=False: {"address": {"ISO3166-2-lvl4": "US-CO"}})
@@ -48,6 +64,12 @@ def test_region_for_point_non_us_is_none(monkeypatch):
     monkeypatch.setattr(places.geocode, "reverse",
                         lambda lat, lon, detail=False: {"address": {"country": "Japan"}})
     assert region_for_point(35.0, 135.0) is None
+
+
+def test_region_for_point_canada_iso(monkeypatch):
+    monkeypatch.setattr(places.geocode, "reverse",
+                        lambda lat, lon, detail=False: {"address": {"ISO3166-2-lvl4": "CA-ON"}})
+    assert region_for_point(43.65, -79.38) == "canada"
 
 
 # --- region_for_points (HYL-68 within-region guard) --------------------------
@@ -72,6 +94,20 @@ def test_region_for_points_mixed_coverage_is_none(monkeypatch):
     seq = iter(["west", None])
     monkeypatch.setattr(places, "region_for_point", lambda lat, lon: next(seq))
     assert region_for_points([(1, 2), (3, 4)]) is None
+
+
+def test_region_for_points_all_canada(monkeypatch):
+    # A Canada-only road trip: every anchor resolves to the one `canada` region, so the
+    # within-region guard passes even across provinces (the reason Canada is one region).
+    monkeypatch.setattr(places, "region_for_point", lambda lat, lon: "canada")
+    assert region_for_points([(1, 2), (3, 4), (5, 6)]) == "canada"
+
+
+def test_region_for_points_us_canada_border_is_none(monkeypatch):
+    # A US<->Canada drive resolves to two different engines -> rejected (no cross-border yet).
+    seq = iter(["west", "canada"])
+    monkeypatch.setattr(places, "region_for_point", lambda lat, lon: next(seq))
+    assert region_for_points([(48.9, -122.5), (49.0, -122.8)]) is None
 
 
 def test_region_for_points_dedupes_repeated_coords(monkeypatch):
