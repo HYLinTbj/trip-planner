@@ -98,9 +98,9 @@ class PlaceCreate(BaseModel):
 
 @app.post("/cities", status_code=201)
 def create_city(body: PlaceCreate, db: Session = Depends(get_session)) -> dict:
-    """Set any place as a trip base: resolve its US region from the coordinates, then
+    """Set any place as a trip base: resolve its region from the coordinates, then
     create (or reuse) a lightweight place with its own POI library + trips. 422 when
-    the point isn't in supported US coverage (the engines cover the contiguous US)."""
+    the point isn't in supported coverage (the engines cover the contiguous US and Canada)."""
     try:
         region = places.region_for_point(body.lat, body.lon)
     except httpx.HTTPError as exc:
@@ -108,8 +108,8 @@ def create_city(body: PlaceCreate, db: Session = Depends(get_session)) -> dict:
     if region is None:
         raise HTTPException(
             status_code=422,
-            detail=("Outside supported coverage — routing covers the contiguous US "
-                    "only (Alaska, Hawaii, and non-US places aren't routable yet)."),
+            detail=("Outside supported coverage — routing covers the contiguous US and "
+                    "Canada (Alaska, Hawaii, and other countries aren't routable yet)."),
         )
     return _city_out(store.add_city(body.name, body.lat, body.lon, region, db))
 
@@ -494,8 +494,9 @@ def _run_route(pois, anchors, start, end, balance, time_limit, profile, locks,
     if region is None:
         raise HTTPException(
             status_code=422,
-            detail=("Route must lie within one supported US region — its anchors span "
-                    "regions or fall outside coverage (cross-region routing isn't supported yet)."),
+            detail=("Route must lie within one supported region (a US census region or "
+                    "Canada) — its anchors span regions or fall outside coverage "
+                    "(cross-region routing isn't supported yet)."),
         )
     win = day_windows or _day_windows_min([], start, end, len(anchors))   # validates scalar start/end
     return _solve(pois, anchors, win, balance, time_limit,
@@ -631,8 +632,8 @@ def route_geometry(req: RouteGeometryRequest, db: Session = Depends(get_session)
         if region is None:
             raise HTTPException(
                 status_code=422,
-                detail="Route must lie within one supported US region "
-                       "(cross-region routing isn't supported yet).")
+                detail="Route must lie within one supported region (a US census region or "
+                       "Canada; cross-region routing isn't supported yet).")
         url = engine_base_url(region=region)
     else:
         url = _engine_url(req.city, db)

@@ -916,7 +916,7 @@ async function loadCities(selectSlug) {
 
 // ===== Destination search: set ANY place as the trip base ====================
 // Geocode free text, then POST /cities to create (or reuse) a place — the server resolves
-// its US region from the coordinates. The new place is then scoped like any other city.
+// its region from the coordinates. The new place is then scoped like any other city.
 let destTimer = null;
 $("dest").addEventListener("input", () => {
   clearTimeout(destTimer);

@@ -3,8 +3,8 @@
 #   docker compose up -d --build
 #
 # Serves: the FastAPI api (:8000, which also serves the static frontend) + Postgres
-# + 4 regional Valhalla engines (northeast/midwest/south/west) + a legacy fallback
-# engine (kyoto). The api routes each city to its census region's engine by container
+# + 5 regional Valhalla engines (northeast/midwest/south/west + canada) + a legacy
+# fallback engine (kyoto). The api routes each city to its region's engine by container
 # name (VALHALLA_REGION_URL_TEMPLATE -> http://valhalla-<region>:8002).
 #
 # Region tilesets are built SEPARATELY (not by compose; they're big and occasional):
@@ -50,9 +50,13 @@ services:
     <<: *region-engine
     volumes: ["./data/regions/west/custom:/custom_files"]
     ports: ["8104:8002"]
+  valhalla-canada:
+    <<: *region-engine
+    volumes: ["./data/regions/canada/custom:/custom_files"]
+    ports: ["8105:8002"]
 
-  # Legacy / non-US fallback engine (kyoto). The api's VALHALLA_URL points here for
-  # any city whose region isn't one of the US census engines.
+  # Legacy fallback engine (kyoto). The api's VALHALLA_URL points here for any city
+  # whose region isn't one of the regional engines above (US census regions + canada).
   valhalla:
     image: ghcr.io/gis-ops/docker-valhalla/valhalla:latest
     volumes: ["./data/valhalla:/custom_files"]
@@ -88,6 +92,8 @@ services:
       valhalla-south:
         condition: service_started
       valhalla-west:
+        condition: service_started
+      valhalla-canada:
         condition: service_started
     restart: unless-stopped
 

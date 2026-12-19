@@ -22,5 +22,11 @@
     "port": 8104,
     "pbf_url": "https://download.geofabrik.de/north-america/us-west-latest.osm.pbf",
     "gtfs": [{ "name": "rtd", "url": "https://www.rtd-denver.com/files/gtfs/google_transit.zip" }]
+  },
+  "canada": {
+    "label": "Canada (whole country, driving)",
+    "port": 8105,
+    "pbf_url": "https://download.geofabrik.de/north-america/canada-latest.osm.pbf",
+    "gtfs": []
   }
 }

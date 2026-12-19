@@ -3,10 +3,10 @@
 Mirrors `osrm.table_durations`: same (lat, lon) input, same SECONDS-matrix output.
 A single Valhalla instance serves every mode via the `costing` parameter, so one URL
 covers foot/car/transit alike (unlike OSRM's instance-per-profile). For the scale-up
-there are several REGIONAL engines (one per US census region, data/regions.json); the
-api picks the right one per request via `url_for_region` (see engine.base_url).
+there are several REGIONAL engines (per US census region, plus one for Canada; data/regions.json);
+the api picks the right one per request via `url_for_region` (see engine.base_url).
 
-    VALHALLA_URL          default http://localhost:8002 (fallback / non-US cities)
+    VALHALLA_URL          default http://localhost:8002 (fallback / cities with no regional engine)
     VALHALLA_REGION_HOST  host of the regional engines (default localhost)
 """
 
@@ -23,8 +23,8 @@ VALHALLA_URL = os.environ.get("VALHALLA_URL", "http://localhost:8002")
 
 # Region -> engine URL registry (scale-up phase 2). Each regional Valhalla serves on
 # its own port (data/regions.json); the api routes each request to the engine for the
-# city's census region. An unknown/None region falls back to VALHALLA_URL — e.g. the
-# legacy per-city engine for non-US cities like kyoto.
+# city's region. An unknown/None region falls back to VALHALLA_URL — e.g. the
+# legacy per-city engine for cities with no regional engine, like kyoto.
 #
 # Two address modes:
 #   dev (default):   http://<VALHALLA_REGION_HOST>:<port>   (engines published on host)

@@ -50,7 +50,7 @@ def reverse(lat: float, lon: float, base_url: str = DEFAULT_NOMINATIM_URL,
 
     `detail=True` also requests structured address fields and returns them under
     an `address` key (e.g. `ISO3166-2-lvl4` / `state`) — used by places.py to map
-    a base coordinate to its US region. The default stays lean for the add form.
+    a base coordinate to its region. The default stays lean for the add form.
     """
     params = {"lat": lat, "lon": lon, "format": "jsonv2"}
     if detail:
