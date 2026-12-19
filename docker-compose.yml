@@ -55,8 +55,8 @@ services:
     volumes: ["./data/regions/canada/custom:/custom_files"]
     ports: ["8105:8002"]
 
-  # Legacy / non-US fallback engine (kyoto). The api's VALHALLA_URL points here for
-  # any city whose region isn't one of the US census engines.
+  # Legacy fallback engine (kyoto). The api's VALHALLA_URL points here for any city
+  # whose region isn't one of the regional engines above (US census regions + canada).
   valhalla:
     image: ghcr.io/gis-ops/docker-valhalla/valhalla:latest
     volumes: ["./data/valhalla:/custom_files"]

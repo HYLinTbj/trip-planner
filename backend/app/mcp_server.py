@@ -163,8 +163,8 @@ def plan_route(day_anchors: list[dict], poi_refs: list[dict] | None = None,
     spans towns — use that id (as returned) in any `locks` you pass. `day_modes` (HYL-74):
     one profile per day (foot|car|bicycle|transit|mixed), e.g. drive the transfer day and
     ride transit the city day; omit for the same mode every day. Errors if the route
-    crosses regions (one regional engine can't route it yet) — keep anchors within one US
-    region for now."""
+    crosses regions (one regional engine can't route it yet) — keep anchors within one
+    region (a US census region, or Canada) for now."""
     try:
         req = main.RoutePlanRequest(
             day_anchors=[main.DayAnchor(**a) for a in day_anchors],
