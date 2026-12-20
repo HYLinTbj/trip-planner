@@ -61,12 +61,14 @@ Before building the first issue of a parent (HYL-258, HYL-259, HYL-260 or HYL-77
 - **How you'll prove it:** which tests and recorded trips, and anything only a check on the owner's PC can show.
 - Under 350 words, plain language, ending with `— Trip Planner builder`.
 
+When you post the note, move the parent to `In Progress` if it is `Backlog` or `Todo`, since planning it is the start of its work.
+
 Build on the next run after the owner replies OK (or with changes you've folded in). Later issues under the same parent follow the agreed note without a new one, unless the plan has to change, in which case post an update and wait again.
 
 ## 4. Build it
 
 1. Read the issue, its comments, its parent, the approach note, the milestone and project descriptions, and the relevant `CLAUDE.md` sections. The Done-when list is the acceptance list.
-2. Create `hyl-<number>-<slug>` from `origin/main` and move the issue to `In Progress`.
+2. Create `hyl-<number>-<slug>` from `origin/main` and move the issue to `In Progress`. If the issue has a parent whose status is `Backlog` or `Todo`, move the parent to `In Progress` too. Never move a parent backward or to `Done`: Linear's Parent auto-close marks it `Done` when its last sub-issue is done.
 3. Write tests with the code. Every behaviour change has a test that fails without it. Tests stay pure: monkeypatch engines, database and network as `backend/tests/` does.
 4. **Recorded trips:** when a change depends on real map data (travel times, opening hours, per-date intervals, retiming), test it against the recorded trips in `backend/tests/fixtures/recorded/`. If none exist yet, the first such issue includes a small recorder script (`scripts/record_trip.py`) that captures a trip's matrices and hours from the owner's running engines into that folder, using public places only, and its PR asks the owner to run it once on the PC. Never invent recorded data.
 5. Keep the design rules: no stop while its place is closed; true, tested reasons; the grounding invariant; the module seams (`engine.py`, `store.py`, `main._solve`); one Alembic head and additive migrations, with trips saved before the change still loading; honest `travel_min`; `esc()` on every interpolated frontend string; nothing personal in the diff.
