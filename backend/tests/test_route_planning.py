@@ -459,3 +459,73 @@ def test_mixed_with_no_transit_arcs_carries_a_warning(monkeypatch):
 def test_mixed_with_transit_arcs_has_no_warning(monkeypatch):
     res = _mixed_harness(monkeypatch, "transit")
     assert "warnings" not in res
+
+
+# --- HYL-342: the stages, and each plan keeping its own matrices ---------------
+
+def _route_minutes(matrix, day, node_of, start_node, end_node):
+    nodes = [start_node, *(node_of[s["poi_id"]] for s in day["stops"]), end_node]
+    return sum(matrix[a][b] for a, b in zip(nodes, nodes[1:]))
+
+
+@pytest.mark.parametrize("buffers", [(0, 0, 0), (0, 5, 0)])
+@pytest.mark.parametrize("violations, winner", [([1, 2], 1), ([1, 0], 2)])
+def test_returned_plan_keeps_the_matrices_it_was_solved_on(
+        monkeypatch, violations, winner, buffers):
+    # Pass 1's legs all re-time 20 min slower, so pass 2 solves on slower arcs. Whichever
+    # pass is returned, the check and explain stages must see the minutes THAT plan used:
+    # if the passes shared a matrix, pass 1's plan would come back with pass 2's minutes.
+    monkeypatch.setattr(main.places, "region_for_points", lambda pts: "west")
+    monkeypatch.setattr(main, "RETIME_MAX_RESOLVES", 1)
+    engine_matrix = matrix_from_positions([0, 10, 3, 7], gap=10)
+    monkeypatch.setattr(main, "get_matrix_min", lambda coords, **kw: engine_matrix)
+    script = list(violations)
+
+    def slower_legs(days, day_windows, by_id, pins, **kw):
+        out = []
+        for d in days:
+            leg_back = d["travel_min"] - sum(s["travel_in"] for s in d["stops"])
+            out.append({"stops": [{"travel_min_retimed": s["travel_in"] + 20, "delta_min": 20}
+                                  for s in d["stops"]],
+                        "return_travel_min_retimed": leg_back + 20, "return_delta_min": 20})
+        return {"legs_retimed": 1, "violations": script.pop(0), "days": out}
+
+    monkeypatch.setattr(main, "retime_plan", slower_legs)
+    seen = []
+    monkeypatch.setattr(main, "_check", lambda req, solved: seen.append(("check", req, solved)))
+    monkeypatch.setattr(main, "_explain",
+                        lambda req, solved: seen.append(("explain", req, solved)))
+
+    pois = [make_poi("p1", lat=3, lon=0), make_poi("p2", lat=7, lon=0)]
+    anchors = [((0, 0, "A"), (10, 0, "B"))]
+    res = main._run_route(pois, anchors, "09:00", "19:00", 5, 1, "transit", [],
+                          buffers=buffers)
+
+    assert not script                                      # both passes ran
+    assert [stage for stage, _, _ in seen] == ["check", "explain"]
+    _, req, solved = seen[0]
+    assert seen[1][2] is solved
+    assert solved.days is res["days"]                      # the plan being returned
+    day, mats = res["days"][0], solved.mats["transit"]
+    assert len(day["stops"]) == 2
+    raw = _route_minutes(mats.raw, day, req.node_of, *req.day_anchors[0])
+    inflated = _route_minutes(mats.inflated, day, req.node_of, *req.day_anchors[0])
+    assert raw == day["travel_min"]
+    assert inflated - raw == day["buffer_min"] == 3 * buffers[1]
+    assert (mats.raw == engine_matrix) == (winner == 1)
+    assert engine_matrix == matrix_from_positions([0, 10, 3, 7], gap=10)   # never written to
+
+
+def test_infeasible_plan_still_goes_through_every_stage(monkeypatch):
+    monkeypatch.setattr(main.places, "region_for_points", lambda pts: "west")
+    monkeypatch.setattr(main, "get_matrix_min", _line_matrix)
+    seen = []
+    monkeypatch.setattr(main, "_check", lambda req, solved: seen.append(solved.feasible))
+    monkeypatch.setattr(main, "_explain", lambda req, solved: seen.append(solved.feasible))
+    pois = [make_poi("p1", lat=3, lon=0,
+                     hours={"default": {"open": "05:00", "close": "06:00"}})]
+    res = main._run_route(pois, [((0, 0, "A"), (10, 0, "B"))], "09:00", "19:00", 5, 1,
+                          "transit", [Lock(poi_id="p1", type="include")])
+    assert res["feasible"] is False and res["reason"]
+    assert res["days"] == [] and "retiming" not in res
+    assert seen == [False, False]
