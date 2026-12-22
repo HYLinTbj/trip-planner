@@ -18,8 +18,12 @@ const val = (id) => $(id).value;
 // popup — names, tags, rationales and geocoder results are untrusted (see models.py).
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const setStatus = (t, warn) => { $("status").textContent = ""; $("status").append(
-  warn ? Object.assign(document.createElement("span"), { className: "warn", textContent: t }) : t); };
+// The status line sits in the rail; the sticky bar under the itinerary repeats it, so a
+// solve error is visible next to the button that caused it (HYL-338).
+const setStatus = (t, warn) => ["status", "reopt-msg"].forEach((id) => {
+  $(id).textContent = "";
+  $(id).append(warn ? Object.assign(document.createElement("span"), { className: "warn", textContent: t }) : t);
+});
 
 // The map is reference, not the star — collapse it so the itinerary gets the width.
 // Leaflet must re-measure after the grid column resizes, hence invalidateSize().
@@ -55,7 +59,7 @@ const cityQ = () => (currentCity ? "?city=" + encodeURIComponent(currentCity) : 
 
 // Disable the action buttons while a solve/save is in flight.
 function setBusy(on) {
-  ["go", "reopt", "trip-save"].forEach((id) => { const b = $(id); if (b) b.disabled = on; });
+  ["go", "reopt", "reopt-bar", "trip-save"].forEach((id) => { const b = $(id); if (b) b.disabled = on; });
 }
 
 function numIcon(n, color) {
@@ -335,17 +339,15 @@ window.pinStop = (id, day) => {
   onEdit(id);
 };
 
+// Both Re-optimize buttons (rail + sticky bar) carry the count; the bar glows while n > 0.
 function updatePending() {
   const n = touched.size;
-  const btn = $("reopt");
-  if (n > 0) {
-    btn.classList.add("pending");
-    btn.textContent = `Re-optimize (${n})`;
-    setStatus(`${n} pending edit${n > 1 ? "s" : ""} — click Re-optimize`, true);
-  } else {
-    btn.classList.remove("pending");
-    btn.textContent = "Re-optimize";
-  }
+  ["reopt", "reopt-bar"].forEach((id) => {
+    $(id).classList.toggle("pending", n > 0);
+    $(id).textContent = n > 0 ? `Re-optimize (${n})` : "Re-optimize";
+  });
+  $("pending-bar").classList.toggle("pending", n > 0);
+  if (n > 0) setStatus(`${n} pending edit${n > 1 ? "s" : ""} — click Re-optimize`, true);
 }
 
 function render(p) {
@@ -521,93 +523,177 @@ function retimeTag(rs) {
   return warn;
 }
 
-function renderTimeline(p) {
-  const days = p.days.length;
-  const routed = !p.base;   // route mode: per-day start/end anchors
-  const inDays = new Set(p.days.flatMap((d) => d.stops.map((s) => s.poi_id)));
-  let h = "";
+// ===== The time spine (HYL-338): each day's stops on a vertical time line ==================
+const hhmmToMin = (t) => {
+  const m = /^(\d+):(\d\d)$/.exec(t || "");
+  return m ? +m[1] * 60 + +m[2] : null;
+};
+const fmtMins = (m) => m < 60 ? `${m}m` : `${Math.floor(m / 60)}h${m % 60 ? ` ${m % 60}m` : ""}`;
 
-  p.days.forEach((day, di) => {
-    const color = COLORS[di % COLORS.length];
-    const mw = modeWords(day.mode || p.profile);   // HYL-74 tier 2: label by this day's own mode
-    const rt = p.retiming && p.retiming.days && p.retiming.days[di];   // HYL-73: live solves only
-    const from = routed ? esc(day.start.name || "start") : "base";
-    const to = routed ? esc(day.end.name || "end") : "base";
-    // Real calendar date next to the ordinal once the trip is dated — from the saved
-    // payload (day.date) or, on an unsaved plan, the header's start-date input.
-    const iso = day.date || addDaysISO(val("trip-date"), di);
-    const when = iso ? ` <span class="muted">· ${fmtDate(iso)}</span>` : "";
-    const modeChip = day.mode ? ` <span class="muted">· by ${DAY_MODE_LABELS[day.mode] || esc(day.mode)}</span>` : "";   // HYL-74 tier 2
-    const head = (routed
-      ? `Day ${di + 1}${when} <span class="muted">· ${from} → ${to}</span>`
-      : `Day ${di + 1}${when}`) + modeChip;
-    h += `<div class="day"><h3><span class="dot" style="background:${color}"></span>${head}</h3>`;
-    if (!day.stops.length) {
-      h += routed
-        ? `<div class="leg muted">${mw.verb} ${from} → ${to} — no stops · ${day.travel_min}m${bufTag(day.buffer_min)}</div></div>`
-        : `<div class="muted">(free day)</div></div>`;
-      return;
-    }
-    h += `<div class="leg muted">${day.day_start} · leave ${from}</div>`;
-    day.stops.forEach((s, si) => {
-      const lk = locks[s.poi_id];
-      const pinned = lk && lk.type === "pin";
-      const lockedHere = lk && lk.type === "day" && lk.day === di;
-      const movePending = lk && lk.type === "day" && lk.day !== di;
-      const removePending = lk && lk.type === "exclude";
-      const sel = lk && (lk.type === "day" || lk.type === "pin") ? lk.day : di;
-      let badge = "";
-      if (removePending) badge = `<span class="badge remove">will remove</span>`;
-      else if (pinned) badge = `<span class="badge lock">📌 ${lk.time}</span>`;
-      else if (movePending) badge = `<span class="badge move">→ Day ${lk.day + 1}</span>`;
-      else if (lockedHere) badge = `<span class="badge lock">🔒 locked</span>`;
-      // HYL-93: day-of progress from a loaded saved trip (fresh unsolved plans carry none)
-      const st = s.status || "planned";
-      if (st === "done") badge += `<span class="badge add">✓ done</span>`;
-      else if (st === "skipped") badge += `<span class="badge remove">skipped</span>`;
-      const legMode = s.mode_in ? ` ${modeWords(s.mode_in).verb}` : "";   // HYL-74: this leg's real mode
-      h += `<div class="stop ${st !== "planned" ? st : ""} ${lockedHere || pinned ? "locked" : ""} ${movePending || removePending ? "pending" : ""}">` +
-        `<span class="t">${s.arrival_hhmm}</span>${retimeTag(rt && rt.stops && rt.stops[si])}<b>${si + 1}. ${esc(s.name)}</b>${badge}` +
-        `<div class="row">` +
-        `<select onchange="moveStop('${s.poi_id}', +this.value)">${dayOptions(days, sel)}</select>` +
-        `<button title="lock to this day" onclick="toggleLock('${s.poi_id}', ${di})">${lockedHere ? "🔒" : "🔓"}</button>` +
-        `<button title="pin arrival time" onclick="pinStop('${s.poi_id}', ${di})">${pinned ? "📌" : "⏰"}</button>` +
-        `<button title="remove from trip" onclick="excludeStop('${s.poi_id}')">${removePending ? "↺ keep" : "✕"}</button>` +
-        `<span class="muted">${s.dwell}m · +${s.travel_in}m${legMode}${s.buffer_in > 0 ? ` +${s.buffer_in}m buf` : ""}</span>` +
-        `</div></div>`;
-    });
-    // HYL-73: the honest return time (real transit at the planned hours), when it drifts.
-    const retChip = rt && rt.return_delta_min >= 1
-      ? ` <span class="retime" title="with real transit times">→ ${rt.return_retimed_hhmm}</span>` : "";
-    const retWarn = rt && rt.violation && !(rt.stops || []).some((r) => r.violation)
-      ? ` <span class="warn" title="returns after the day ends">⚠</span>` : "";
-    h += `<div class="leg muted">${day.return_hhmm}${retChip}${retWarn} · ${routed ? "arrive " + to : "back at base"} — ${day.stops.length} stops, ${day.travel_min}m ${mw.gerund}${bufTag(day.buffer_min)}</div></div>`;
+// Split the time around a day's stops into road time, reserved travel buffer and slack
+// (whatever is left: waiting for a place to open, the per-stop cushion, spare time).
+// `legs[i]` leads into stop i; `back` is the leg to the day's end anchor; `spare` is what
+// remains after getting back. A saved trip's stops don't carry `buffer_in`, so there the
+// travel buffer is part of the slack. An unknown time gives slack 0, never a guess.
+function dayGaps(day) {
+  const gap = (from, to, travel, buffer) => {
+    const free = from === null || to === null ? 0 : to - from - travel - buffer;
+    return { travel, buffer, slack: Math.max(0, free) };
+  };
+  // A mid-day replan re-solves from "now" but doesn't save that time, and it deletes skipped
+  // stops. So once a dated day has begun, only the time between two stops that are both still
+  // planned is known to be slack; the same goes for the time after any done stop.
+  const begun = !!day.date && localDate(day.date) <= new Date();
+  let at = begun ? null : hhmmToMin(day.day_start);
+  let done = false;
+  const legs = day.stops.map((s) => {
+    const from = done || (begun && s.status === "done") ? null : at;
+    at = s.departure;
+    done = s.status === "done";
+    return gap(from, s.arrival, s.travel_in || 0, s.buffer_in || 0);
   });
+  const sum = (k) => legs.reduce((a, l) => a + l[k], 0);
+  const known = day.stops.every((s) => s.buffer_in !== undefined);
+  const ret = hhmmToMin(day.return_hhmm), end = hhmmToMin(day.day_end);
+  return {
+    legs,
+    back: gap(done ? null : at, ret, Math.max(0, (day.travel_min || 0) - sum("travel")),
+      known ? Math.max(0, (day.buffer_min || 0) - sum("buffer")) : 0),
+    spare: ret === null || end === null ? 0 : Math.max(0, end - ret),
+  };
+}
 
+// One row of the spine: time | node on the line | content. A gap row's height follows its
+// minutes (within limits), so a day's rhythm shows at a glance.
+const spineRow = (kind, time, node, body, mins) =>
+  `<li class="sp-row sp-${kind}"${mins === undefined ? "" : ` style="min-height:${Math.min(96, Math.max(30, Math.round(mins * 0.8)))}px"`}>` +
+  `<div class="sp-time">${time}</div><div class="sp-line">${node}</div><div class="sp-body">${body}</div></li>`;
+function gapRows(g, verb) {
+  return spineRow("travel", "", "", `${verb} ${fmtMins(g.travel)}${bufTag(g.buffer)}`, g.travel + g.buffer) +
+    (g.slack > 0 ? spineRow("slack", "", "", `${fmtMins(g.slack)} slack`, g.slack) : "");
+}
+
+function stopCard(s, si, di, days) {
+  const lk = locks[s.poi_id];
+  const pinned = lk && lk.type === "pin";
+  const lockedHere = lk && lk.type === "day" && lk.day === di;
+  const movePending = lk && lk.type === "day" && lk.day !== di;
+  const removePending = lk && lk.type === "exclude";
+  const sel = lk && (lk.type === "day" || lk.type === "pin") ? lk.day : di;
+  let badge = "";
+  if (removePending) badge = `<span class="badge remove">will remove</span>`;
+  else if (pinned) badge = `<span class="badge lock">📌 ${esc(lk.time)}</span>`;
+  else if (movePending) badge = `<span class="badge move">→ Day ${lk.day + 1}</span>`;
+  else if (lockedHere) badge = `<span class="badge lock">🔒 locked</span>`;
+  // HYL-93: day-of progress from a loaded saved trip (fresh unsolved plans carry none)
+  const st = s.status || "planned";
+  if (st === "done") badge += `<span class="badge add">✓ done</span>`;
+  else if (st === "skipped") badge += `<span class="badge remove">skipped</span>`;
+  const cls = ["stop", st !== "planned" ? st : "", lockedHere || pinned ? "locked" : "",
+    movePending || removePending ? "pending" : ""].filter(Boolean).join(" ");
+  const data = `data-id="${esc(s.poi_id)}" data-day="${di}"`;
+  const name = esc(s.name);
+  return `<div class="${cls}">` +
+    `<div class="stop-head"><b>${name}</b>${badge}<span class="stay">${fmtMins(s.dwell)} here</span></div>` +
+    `<div class="stop-ctl">` +
+    `<select data-act="move" ${data} title="move to another day" aria-label="Day for ${name}">${dayOptions(days, sel)}</select>` +
+    `<button type="button" data-act="lock" ${data} title="lock to this day" aria-label="Lock ${name} to this day" aria-pressed="${!!lockedHere}">${lockedHere ? "🔒 Locked" : "🔓 Lock"}</button>` +
+    `<button type="button" data-act="pin" ${data} title="pin arrival time" aria-label="Pin arrival time for ${name}" aria-pressed="${!!pinned}">${pinned ? "📌 Pinned" : "⏰ Pin"}</button>` +
+    `<button type="button" data-act="remove" ${data} title="remove from trip" aria-label="${removePending ? "Keep" : "Remove"} ${name}">${removePending ? "↺ Keep" : "✕ Remove"}</button>` +
+    `</div></div>`;
+}
+
+function renderDay(p, day, di) {
+  const routed = !p.base;   // route mode: per-day start/end anchors
+  const mode = day.mode || p.profile;
+  const mw = modeWords(mode);   // HYL-74 tier 2: label by this day's own mode
+  const rt = p.retiming && p.retiming.days && p.retiming.days[di];   // HYL-73: live solves only
+  const from = routed ? esc(day.start.name || "start") : "base";
+  const to = routed ? esc(day.end.name || "end") : "base";
+  // Real calendar date next to the ordinal once the trip is dated — from the saved
+  // payload (day.date) or, on an unsaved plan, the header's start-date input.
+  const iso = day.date || addDaysISO(val("trip-date"), di);
+  const sub = [
+    iso ? fmtDate(iso) : "",
+    routed ? `${from} → ${to}` : "",
+    day.mode ? `by ${DAY_MODE_LABELS[day.mode] || esc(day.mode)}` : "",   // HYL-74 tier 2
+  ].filter(Boolean).map((t) => ` · ${t}`).join("");
+  let h = `<section class="day" style="--day:${COLORS[di % COLORS.length]}">` +
+    `<h3><span class="dot"></span>Day ${di + 1}${sub ? `<span class="day-sub">${sub}</span>` : ""}</h3>`;
+  if (!day.stops.length)
+    return h + (routed
+      ? `<div class="leg">${mw.verb} ${from} → ${to} — no stops · ${day.travel_min}m${bufTag(day.buffer_min)}</div></section>`
+      : `<div class="muted">(free day)</div></section>`);
+
+  const gaps = dayGaps(day);
+  const verb = (legMode) => modeWords(legMode || mode).verb;   // HYL-74: a mixed leg's real mode
+  h += `<ol class="spine">` + spineRow("anchor", day.day_start || "", "", `leave ${from}`);
+  day.stops.forEach((s, si) => {
+    const time = `<span class="t">${s.arrival_hhmm}</span>` +
+      `<span class="until">– ${s.departure_hhmm}</span>${retimeTag(rt && rt.stops && rt.stops[si])}`;
+    h += gapRows(gaps.legs[si], verb(s.mode_in)) +
+      spineRow("stop", time, `<span class="sp-num">${si + 1}</span>`, stopCard(s, si, di, p.days.length));
+  });
+  // HYL-73: the honest return time (real transit at the planned hours), when it drifts.
+  const drift = rt && rt.return_delta_min >= 1;
+  const retChip = drift
+    ? ` <span class="retime" title="with real transit times">→ ${rt.return_retimed_hhmm}</span>` : "";
+  const retWarn = rt && rt.violation && !(rt.stops || []).some((r) => r.violation)
+    ? ` <span class="warn" title="returns after the day ends">⚠</span>` : "";
+  const spare = gaps.spare > 0 && !drift ? ` · ${fmtMins(gaps.spare)} spare before ${day.day_end}` : "";
+  return h + gapRows(gaps.back, verb(day.return_mode)) +
+    spineRow("anchor", `${day.return_hhmm || ""}${retChip}${retWarn}`, "",
+      `${routed ? "arrive " + to : "back at base"}${spare}`) +
+    `</ol><div class="leg">${day.stops.length} stop${day.stops.length > 1 ? "s" : ""}, ${day.travel_min}m ${mw.gerund}${bufTag(day.buffer_min)}</div></section>`;
+}
+
+function renderTimeline(p) {
+  const inDays = new Set(p.days.flatMap((d) => d.stops.map((s) => s.poi_id)));
+  let h = p.days.map((day, di) => renderDay(p, day, di)).join("");
+
+  // Places outside the schedule: dropped by the solver, or removed by the user.
+  const offRow = (id, mark, act, label, badge = "") =>
+    `<div class="off-row"><span class="off-name">${mark}</span>${badge}` +
+    `<button type="button" class="secondary" data-act="${act}" data-id="${esc(id)}">${label}</button></div>`;
   if (p.dropped.length) {
-    h += `<div class="day"><h3>Dropped (didn't fit)</h3>`;
+    h += `<section class="day"><h3>Dropped (didn't fit)</h3>`;
     [...p.dropped].sort((a, b) => b.importance - a.importance).forEach((d) => {
       const willAdd = locks[d.poi_id] && locks[d.poi_id].type === "include";
-      h += `<div class="stop"><span class="muted">✗ ${esc(d.name)}</span>` +
-        `${willAdd ? ' <span class="badge add">will add</span>' : ""} ` +
-        `<button onclick="includeStop('${d.poi_id}')">${willAdd ? "↺ undo" : "＋ must-visit"}</button></div>`;
+      h += offRow(d.poi_id, `✗ ${esc(d.name)}`, "include", willAdd ? "↺ undo" : "＋ must-visit",
+        willAdd ? `<span class="badge add">will add</span>` : "");
     });
-    h += `</div>`;
+    h += `</section>`;
   }
 
   const removed = Object.values(locks).filter((l) => l.type === "exclude" && !inDays.has(l.poi_id));
   if (removed.length) {
-    h += `<div class="day"><h3>Removed</h3>`;
+    h += `<section class="day"><h3>Removed</h3>`;
     removed.forEach((l) => {
       const name = (metaOf[l.poi_id] && metaOf[l.poi_id].name) || l.poi_id;
-      h += `<div class="stop"><span class="muted">⃠ ${esc(name)}</span> ` +
-        `<button onclick="restore('${l.poi_id}')">restore</button></div>`;
+      h += offRow(l.poi_id, `⃠ ${esc(name)}`, "restore", "restore");
     });
-    h += `</div>`;
+    h += `</section>`;
   }
 
   $("timeline").innerHTML = h;
 }
+
+// One listener for every itinerary control. Ids travel in data attributes, so an id is
+// never parsed as code the way it would be inside an inline onclick.
+const STOP_ACTIONS = {
+  lock: (id, day) => toggleLock(id, day),
+  pin: (id, day) => pinStop(id, day),
+  remove: (id) => excludeStop(id),
+  include: (id) => includeStop(id),
+  restore: (id) => restore(id),
+};
+$("timeline").addEventListener("click", (ev) => {
+  const el = ev.target.closest("button[data-act]");
+  if (el) STOP_ACTIONS[el.dataset.act](el.dataset.id, +el.dataset.day);
+});
+$("timeline").addEventListener("change", (ev) => {
+  if (ev.target.dataset.act === "move") moveStop(ev.target.dataset.id, +ev.target.value);
+});
 
 // ===== POI library: load + draw the "known places not in this plan" pool =====
 async function loadPois() {
@@ -838,6 +924,7 @@ function clearCandidates() {
 
 $("go").addEventListener("click", freshPlan);
 $("reopt").addEventListener("click", reoptimize);
+$("reopt-bar").addEventListener("click", reoptimize);
 $("suggest").addEventListener("click", runSuggest);
 
 // Point the sidebar + map at a city: its base, map center, title, and whether the
