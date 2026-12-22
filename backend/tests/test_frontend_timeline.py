@@ -82,6 +82,19 @@ def test_no_slack_is_claimed_after_a_done_stop():
     assert day_gaps(make_plan(stops))["legs"][1]["slack"] == 0
 
 
+def slacks(day_date, *statuses):
+    stops = [stop(f"s{i}", 600 + 120 * i, 60, 10, status=st) for i, st in enumerate(statuses)]
+    return [leg["slack"] for leg in day_gaps(make_plan(stops, date=day_date))["legs"]]
+
+
+def test_a_begun_day_claims_slack_only_between_planned_stops():
+    # A replan's start time isn't saved, and it deletes skipped stops, so on a day under way
+    # the first leg and the time between done stops may hide a replan.
+    assert slacks("2000-01-03", "planned", "planned") == [0, 50]
+    assert slacks("2000-01-03", "done", "done", "planned") == [0, 0, 0]
+    assert slacks("2999-01-03", "planned", "planned") == [50, 50]
+
+
 def test_unknown_or_contradictory_times_never_give_slack():
     stops = [stop("museum", 545, 60, 20)]           # arrives before 09:00 + 20m
     g = day_gaps(make_plan(stops, day_end=None, return_hhmm=None))

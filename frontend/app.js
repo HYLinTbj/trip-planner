@@ -540,12 +540,14 @@ function dayGaps(day) {
     const free = from === null || to === null ? 0 : to - from - travel - buffer;
     return { travel, buffer, slack: Math.max(0, free) };
   };
-  let at = hhmmToMin(day.day_start);
+  // A mid-day replan re-solves from "now" but doesn't save that time, and it deletes skipped
+  // stops. So once a dated day has begun, only the time between two stops that are both still
+  // planned is known to be slack; the same goes for the time after any done stop.
+  const begun = !!day.date && localDate(day.date) <= new Date();
+  let at = begun ? null : hhmmToMin(day.day_start);
   let done = false;
   const legs = day.stops.map((s) => {
-    // Nobody recorded when a done stop was really left (a mid-day replan starts from "now"),
-    // so the time between it and the next planned stop isn't known to be slack.
-    const from = done && s.status !== "done" ? null : at;
+    const from = done || (begun && s.status === "done") ? null : at;
     at = s.departure;
     done = s.status === "done";
     return gap(from, s.arrival, s.travel_in || 0, s.buffer_in || 0);
