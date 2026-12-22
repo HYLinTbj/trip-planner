@@ -78,13 +78,44 @@ def test_sun_times_use_the_places_own_time_zone():
     assert kyoto == pytest.approx((411, 1006), abs=3)
 
 
-def test_sunset_before_opening_is_closed_not_open_all_night():
-    # In December the sun sets at 16:35, so "17:00-sunset" has no open time at all.
-    assert days("17:00-sunset", MON, 3) == [(), (), ()]
-    ((june_open, june_close),) = days("17:00-sunset", date(2026, 6, 15))[0]
-    assert june_open == 1020 and 1220 < june_close < 1240
-    # Real late nights that start at the sun still run past midnight.
+@pytest.mark.parametrize("rule, day, at", [
+    ("17:00-sunset", MON, DENVER),
+    ("19:30-sunset", MON, DENVER),
+    ("sunrise-07:00", MON, DENVER),
+    ("18:00-sunset", date(2026, 10, 31), DENVER),      # sunset crosses 18:00 around here
+    ("17:00-sunset", date(2026, 11, 27), (48.85, 2.35)),
+    ("sunrise-sunset", date(2026, 12, 15), TROMSO),    # polar night
+])
+def test_a_range_the_sun_leaves_empty_is_closed_not_open_all_night(rule, day, at):
+    for shut in days(rule, day - timedelta(days=1), 3, at=at):
+        # The day before the crossing may be open for its last minutes, never overnight.
+        assert sum(e - s for s, e in shut) <= 5
+
+
+def test_an_empty_sun_range_keeps_the_rest_of_the_day():
+    assert days("10:00-16:00,17:00-sunset", MON, 2) == [((600, 960),)] * 2
+
+
+def test_sun_ranges_that_do_cross_midnight():
     assert days("Mo sunset-02:00", MON)[0][0][1] == 1560
+    ((opens, closes),) = days("Mo 20:00-sunrise", MON)[0]
+    assert opens == 1200 and closes == pytest.approx(1440 + 427, abs=3)
+    # Reykjavik's June sunset is just after midnight.
+    ((opens, closes),) = days("We 08:00-sunset", date(2026, 6, 17), at=(64.147, -21.94))[0]
+    assert opens == 480 and 1440 <= closes < 1450
+
+
+def test_sun_offsets():
+    ((lo, hi),) = days("sunrise-sunset", MON)[0]
+    assert days("(sunrise+01:00)-(sunset-00:30)", MON) == [((lo + 60, hi - 30),)]
+
+
+@pytest.mark.parametrize("first", [MON + timedelta(days=i) for i in range(7)])
+def test_fallback_rule_reads_the_same_from_any_first_date(first):
+    # "|| by appointment" covers only the days the main hours leave closed.
+    for i, day in enumerate(days('Mo-Fr 10:00-17:00 || "by appointment"', first, 7)):
+        weekday = (first + timedelta(days=i)).weekday()
+        assert day == (((600, 1020),) if weekday < 5 else None)
 
 
 def test_midnight_sun_is_open_all_day():
@@ -100,6 +131,8 @@ def test_late_night_on_a_holiday_keeps_its_night():
     ("Tu-Su 10:00-17:00; PH off", ((600, 1020),)),
     ("Sa,Su 08:00-13:00", ((480, 780),)),                          # mostly closed: an open day
     ("Mo-We 10:00-20:00; Th-Sa 10:00-17:00", ((600, 1020),)),      # tie: the shorter day
+    ("Fr,Sa 20:00-02:00", ((1200, 1560),)),                        # not the 00:00-02:00 tail
+    ('Mo-Fr 10:00-17:00 || "by appointment"', ((600, 1020),)),
     ("off", ()),
     ("unknown", None),
 ])
@@ -107,10 +140,11 @@ def test_undated_trip_uses_the_most_common_open_day(rule, expected):
     assert typical_intervals(rule, *DENVER, START) == expected
 
 
-def test_undated_sun_hours_are_open_on_every_day_of_the_year():
+def test_undated_sun_hours_are_a_middling_day():
     ((lo, hi),) = typical_intervals("sunrise-sunset", *DENVER, START)
-    for (s, e), in days("sunrise-sunset", START, 364):
-        assert s <= lo < hi <= e
+    assert hi - lo == pytest.approx(12 * 60, abs=20)
+    # Shut for part of the year by the sun, but still a place you can visit.
+    assert typical_intervals("17:00-sunset", *DENVER, START)[0][0] == 1020
 
 
 @pytest.mark.parametrize("hours, rule", [
@@ -120,6 +154,7 @@ def test_undated_sun_hours_are_open_on_every_day_of_the_year():
      "Mo,Tu,We,Th,Sa,Su 09:00-17:00; Fr 09:00-21:00"),
     ({"tue": {"open": "10:00", "close": "17:00"}}, "Tu 10:00-17:00"),   # other days closed
     ({"summer": {"open": "10:00", "close": "17:00"}}, "Mo-Su 10:00-17:00"),
+    ({"default": {"open": "09:00", "close": "09:00"}}, "off"),          # no time, not 24 h
     (None, None),
     ({}, None),
     ({"default": {"open": "nine", "close": "17:00"}}, None),
