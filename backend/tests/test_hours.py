@@ -63,6 +63,23 @@ def test_only_the_date_the_rule_calls_unknown_is_unknown(rule):
     assert days(rule, date(2026, 12, 11), 3) == [((600, 1020),), None, ()]
 
 
+@pytest.mark.parametrize("rule, first, expected", [
+    # hours added with "," don't turn the rest of the note's days into open time
+    ('Mo-Su "by appointment", Sa,Su 10:00-14:00', date(2026, 12, 11),
+     [None, ((600, 840),), ((600, 840),), None]),
+    ('"by appointment", Mo-Fr 10:00-17:00', date(2026, 12, 11), [((600, 1020),), None]),
+    ('Mo-Su open "by appointment", Sa 10:00-14:00', date(2026, 12, 11), [None, ((600, 840),)]),
+    ('24/7 "by appointment", Sa 10:00-14:00', date(2026, 12, 11), [None, ((600, 840),)]),
+    ('00:00-24:00 "by appointment", Sa 10:00-14:00', date(2026, 12, 11), [None, ((600, 840),)]),
+    # a note beside real hours, or on a closed day, changes nothing
+    ('Fr 10:00-17:00 "ring; or call, please"; Sa off "private"', date(2026, 12, 11),
+     [((600, 1020),), ()]),
+    ('Fr 12:00-24:00 "ring", Sa 00:00-24:00', date(2026, 12, 11), [((720, 1440),), ((0, 1440),)]),
+])
+def test_a_note_without_hours_is_unknown(rule, first, expected):
+    assert days(rule, first, len(expected)) == expected
+
+
 def test_dates_keep_their_order_and_may_have_gaps():
     dates = [date(2026, 12, 9), MON, MON]
     assert open_intervals("Mo 10:00-12:00; We 13:00-15:00", dates, *DENVER) == [
@@ -140,6 +157,11 @@ def test_fallback_rule_reads_the_same_from_any_first_date(first):
     # the sun leaves the main hours empty, so the fallback applies
     ("17:00-sunset || 10:00-12:00", MON, [((600, 720),)]),
     ("Mo 17:00-sunset; Tu 09:00-11:00 || 10:00-12:00", MON, [((600, 720),), ((540, 660),)]),
+    ("Mo-Fr 17:00-sunset open || Sa 10:00-12:00", MON, [()]),
+    ('Mo-Fr 17:00-sunset "gate" || Mo 10:00-12:00', MON, [((600, 720),)]),
+    ('Mo-Fr 17:00-sunset open "gate" || Mo 10:00-12:00', MON, [((600, 720),)]),
+    ("Mo-Fr 17:00-sunset off || Mo 10:00-12:00", MON, [((600, 720),)]),
+    ("Mo-Fr 17:00-sunset unknown || Mo 10:00-12:00", MON, [((600, 720),)]),
     ("Mo-Su 10:00-12:00, Mo 17:00-sunset || unknown", MON, [((600, 720),)] * 2),
 ])
 def test_fallback_rules_read_as_a_whole(rule, first, expected):
@@ -193,6 +215,10 @@ def test_undated_trip_keeps_places_open_around_the_sun(rule, inside):
 
 
 def test_undated_trip_reads_a_fallback_rule_whole():
+    assert typical_intervals('"by appointment", Mo-Fr 10:00-17:00', *DENVER, START) == (
+        (600, 1020),)
+    assert typical_intervals("Mo-Fr 17:00-sunset open || Sa 10:00-12:00", *DENVER, START) == (
+        typical_intervals("Mo-Fr 17:00-sunset || Sa 10:00-12:00", *DENVER, START))
     assert typical_intervals('Mo-Su 10:00-17:00; Tu off || "call us"', *DENVER, START) == (
         (600, 1020),)
 

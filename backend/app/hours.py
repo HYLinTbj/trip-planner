@@ -47,6 +47,10 @@ _SUN_TIME = re.compile(rf"\(\s*{_EVENT}\s*[+-]\s*\d{{1,2}}:\d{{2}}\s*\)|{_EVENT}
 _OPEN_ENDED = re.compile(rf"({_SUN_TIME.pattern})\s*\+(?!\s*\d)", re.IGNORECASE)
 _CLOCK = re.compile(r"(\d{1,2}):(\d{2})")
 _NEVER = "03:33-03:34"          # stands in for a range the sun leaves empty; _spans drops it
+# An empty range with the state and note that belong to it.
+_NEVER_CLAUSE = re.compile(rf'{_NEVER}(?:\s*(?:open|unknown|off|closed))?(?:\s*"[^"]*")?', re.IGNORECASE)
+# A quoted note, after the text of the same part of the rule.
+_NOTE = re.compile(r'([^;|,"]*)("[^"]*")')
 _MORNING = ("dawn", "sunrise")
 _EVENING = ("sunset", "dusk")
 
@@ -142,6 +146,7 @@ def _days(rule: str | None, first: date, num_days: int, coords: tuple[float, flo
     """Each day's intervals. `typical` leaves out holidays and the end of the night before."""
     rule = (rule or "").strip()
     OpeningHours(rule, coords=coords)       # rejects a bad rule or place
+    rule = _notes_as_unknown(rule)
     place = None if typical else coords     # the parser takes holidays from the coordinates
     if not _has_sun(rule):
         return _split_days(rule, first, num_days, place, not typical)
@@ -154,9 +159,24 @@ def _days(rule: str | None, first: date, num_days: int, coords: tuple[float, flo
         if day == () and _NEVER in day_rule and "||" in rule:
             # The sun left this day no hours, so what follows "||" applies. The parser does
             # that for "off", not for a range that is merely empty.
-            [day] = _split_days(day_rule.replace(_NEVER, "off"), date_, 1, place, not typical)
+            [day] = _split_days(_NEVER_CLAUSE.sub("off", day_rule), date_, 1, place, not typical)
         days.append(day)
     return days
+
+
+def _notes_as_unknown(rule: str) -> str:
+    """A note without hours ("by appointment") says nothing about when the place is open, but
+    the parser reads it as open all day. Say "unknown" there instead."""
+    def mark(m: re.Match) -> str:
+        said, note = m.groups()
+        hours = re.sub(r"00:00\s*-\s*24:00", "", said)      # all day is no better than no hours
+        if _CLOCK.search(hours) or _has_sun(hours) or re.search(r"\b(off|closed|unknown)\b", said,
+                                                                re.IGNORECASE):
+            return m[0]
+        said = re.sub(r"\s*(\bopen)?\s*$", "", said, flags=re.IGNORECASE)
+        return f"{said} unknown {note}"         # the parser rejects two spaces in a row
+
+    return _NOTE.sub(mark, rule).strip()
 
 
 def _sun_times(first: date, num_days: int, coords: tuple[float, float]) -> list[Sun]:
@@ -260,12 +280,10 @@ def _spans(rule: str, first: date, num_days: int,
 
     is_open: list[Interval] = []
     unknown: list[Interval] = []
-    for s, e, (state, comment) in runs:
+    for s, e, (state, _) in runs:
         if state == State.CLOSED or e - s <= 1:       # 1 minute is _NEVER
             continue
-        # A rule that is only a note ("by appointment") parses as open all day. That says
-        # nothing about the hours.
-        if state == State.UNKNOWN or (comment and e - s >= DAY):
+        if state == State.UNKNOWN:
             unknown.append((s, e))
         elif is_open and is_open[-1][1] == s:
             is_open[-1] = (is_open[-1][0], e)
