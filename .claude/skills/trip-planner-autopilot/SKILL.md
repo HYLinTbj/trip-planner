@@ -76,7 +76,7 @@ If the repo's AGENTS.md has a "What counts as risky" section, use that list. Oth
 
 1. Read the Linear issue (its ID is in the PR title), its comments, its parent, its milestone description, and the matching part of the design doc. Turn its Done-when or acceptance list into checks.
 2. Check out the head and run the full checks (see Running the checks). A failing check is a finding.
-3. Run review rounds 1 to 3 on the head commit (section 6), then check the diff yourself against the safety rules below, one by one.
+3. Run the first review's rounds on the head commit (section 6: 2 rounds, or 3 for a high-risk PR), then check the diff yourself against the safety rules below, one by one.
 4. Decide every finding (section 7).
 5. Post one review (see GitHub above) on the head commit. First line: **Verdict: ready to merge** or **Verdict: changes needed** (or **Verdict: waiting on the owner** for section 7's Ask, or when pytest couldn't run). Then the reported findings, most severe first, each with file and line, what goes wrong, and a concrete failing case. Then "Checks: <commands and results>" and "Done-when: <each item met or not>". End with the marker line. Skip style the repo doesn't ask for.
 6. Don't push to the PR. The builder fixes. Post the "Review rounds" comment and the Linear comment (section 8), and stop.
@@ -112,7 +112,7 @@ A `risky` PR is an important one: the owner reads the builder's explainer (a PR 
 1. Read the handoff description (Issue, What was tried, Diff, Error) and the Linear issue. Reproduce the error from the Error section before reading the attempts.
 2. Find the root cause. If the cause is a wrong or missing spec, don't fix: comment on the PR and the Linear issue with the cause, two options and your recommendation, and stop. If the error only happens with the live routing engines or the owner's database and you can't reproduce it here, say what you checked and what the owner should run on the PC, and stop.
 3. Fix it on the same branch, with a test that fails without the fix. Keep the safety rules. If the push to that branch is refused (a cloud session may push only `claude/` branches), push your fix to `claude/hyl-<number>-handoff` from the PR's head, open a PR from it, and comment on the handoff PR with the link.
-4. Run every check, then review rounds 1 to 3 on your fix (section 6) and decide the findings (section 7). Fix, rerun the checks, push, and run round 4 on the new head. If it raises a new issue you fix, run round 5. Stop after round 5.
+4. Run every check, then the first review's rounds on your fix (section 6: 2 rounds, or 3 for a high-risk PR) and decide the findings (section 7). Fix, rerun the checks, push, and run one more round on the new head. If it raises a new issue you fix, run one last round. Stop there.
 5. Rewrite the PR description into four headings (Issue, What changed, How tested, Risk), with the root cause in one paragraph under What changed. Remove the `handoff` label, add `risky` if it meets the list, and mark the PR ready for review.
 6. Report (section 8).
 
@@ -126,23 +126,33 @@ A `risky` PR is an important one: the owner reads the builder's explainer (a PR 
 
 ## 6. Independent review rounds
 
-Run each round in a fresh subagent that knows nothing about the other rounds or about your own reading of the PR. Start rounds 1 to 3 together, in parallel. Give each one only this brief:
+Run each round in a fresh subagent that knows nothing about the other rounds or about your own reading of the PR. For a PR's first review (section 3) or a handoff fix (section 4), start the rounds together, in parallel: rounds 1 and 2 by default, and rounds 1 to 3 when the PR is high-risk (below). Re-reviews and your own older PRs still get one round. Give each one only this brief:
 
 ```
 Review PR #<n> in HYLinTbj/trip-planner at commit <head sha>, round <k>. The repo is checked out at <path>; diff it with git diff origin/main...<head sha>. Review it even though it is a draft, looks simple, or was reviewed before. Make five separate passes: (1) compliance with CLAUDE.md and AGENTS.md; (2) a bug scan of the changed lines; (3) git blame and history of the changed code; (4) comments on earlier PRs that touched these files; (5) code comments in the changed files. Score each issue 0 to 100 for how sure you are it is real and matters, and keep 80 and above. Leave out pre-existing issues, nitpicks and anything the tests or the interpreter already catch. Don't post anything to GitHub or Linear. Return the list: file and lines at that commit, the reason, a failing case if you have one, and the score.
 ```
 
+### High-risk PRs get a third round
+
+Run 3 rounds instead of 2 when the PR does any of these. These are the areas where edge cases pile up and where a third round found bugs the other two missed. Say which item it met in the "Review rounds" comment.
+
+- Changes stored data or its shape: `backend/app/models_db.py`, anything under `alembic/versions/`, or the writes in `backend/app/store.py`.
+- Changes a parser of outside input: LLM-output parsing in `backend/app/llm.py`, or grounding (`candidates.py`, `geocode.py`, MCP `add_poi`).
+- Changes time handling: opening-hours rules, time windows, or `retime.py`.
+- Changes CI or its guards: anything under `.github/`, the pre-push hook, or the Docker `test` stage.
+- Changes more than 400 lines, not counting tests and generated files.
+
 Keep the rounds independent:
 
 - Never pass a round the findings, decisions or fixes from earlier rounds, or your own notes on the PR.
-- Rounds 1, 2 and 3 all review the same commit.
+- The first review's rounds all review the same commit.
 - Write down each round's list as it came back, before you decide anything.
 
 ## 7. Decide each finding
 
 Merge duplicates across rounds, then judge each one on its own evidence:
 
-- **Verify it first.** Read the code path. Where you can, write a test that fails because of the issue (locally; on someone else's PR, describe it in the review instead of pushing it). Agreement between rounds and the scores are hints, not votes: a finding from one round can be real, and a finding from all three can be wrong.
+- **Verify it first.** Read the code path. Where you can, write a test that fails because of the issue (locally; on someone else's PR, describe it in the review instead of pushing it). Agreement between rounds and the scores are hints, not votes: a finding from one round can be real, and a finding from every round can be wrong.
 - **Report** (someone else's PR) or **Fix** (your own code) when it is real and sits in this PR's changes or its Done-when list. A real closed-place, wrong-reason or lost-trip problem counts even if it is rare (a place closed one weekday, a holiday, a stop pinned across a closing time, an old saved trip). A fix comes with a test that would have caught it.
 - **Decline** when it is a false positive, a style point the repo doesn't ask for, behaviour the issue or design intends, or something the tests already cover. Give a one-line reason.
 - **Defer** when it is real but outside this PR: pre-existing code, or a change the issue didn't ask for. File a Backlog issue in the Trip Planner project with the evidence, related to this issue. The owner decides whether to queue it.
@@ -150,7 +160,7 @@ Merge duplicates across rounds, then judge each one on its own evidence:
 
 ## 8. Report
 
-- Post one PR comment headed "Review rounds" with a table: finding (file and line), rounds that raised it (for example 2 of 3), and the decision ("Reported", "Fixed in <short sha>", "Declined: <reason>", "Deferred: HYL-<n>", "Asked on HYL-<n>"). End with the verdict, then the marker line.
+- Post one PR comment headed "Review rounds" with a table: finding (file and line), rounds that raised it (for example 2 of 2, or 2 of 3 on a high-risk PR), and the decision ("Reported", "Fixed in <short sha>", "Declined: <reason>", "Deferred: HYL-<n>", "Asked on HYL-<n>"). End with the verdict, then the marker line.
 - On the Linear issue, comment with the PR link, the verdict in one line, the review counts and a "Your part" line: what only the owner can do (merge, answer a question, run the tests or a live check on the PC), or "Nothing: merge when ready."
 
 ## Hands-on issues
