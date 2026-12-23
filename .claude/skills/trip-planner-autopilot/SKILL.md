@@ -132,6 +132,12 @@ Run each round in a fresh subagent that knows nothing about the other rounds or 
 Review PR #<n> in HYLinTbj/trip-planner at commit <head sha>, round <k>. The repo is checked out at <path>; diff it with git diff origin/main...<head sha>. Review it even though it is a draft, looks simple, or was reviewed before. Make five separate passes: (1) compliance with CLAUDE.md and AGENTS.md; (2) a bug scan of the changed lines; (3) git blame and history of the changed code; (4) comments on earlier PRs that touched these files; (5) code comments in the changed files. Score each issue 0 to 100 for how sure you are it is real and matters, and keep 80 and above. Leave out pre-existing issues, nitpicks and anything the tests or the interpreter already catch. Don't post anything to GitHub or Linear. Return the list: file and lines at that commit, the reason, a failing case if you have one, and the score.
 ```
 
+Keep the rounds independent:
+
+- Never pass a round the findings, decisions or fixes from earlier rounds, or your own notes on the PR.
+- The first review's rounds all review the same commit.
+- Write down each round's list as it came back, before you decide anything.
+
 ### High-risk PRs get a third round
 
 Run 3 rounds instead of 2 when the PR does any of these. These are the areas where edge cases pile up and where a third round found bugs the other two missed. Say which item it met in the "Review rounds" comment.
@@ -141,12 +147,6 @@ Run 3 rounds instead of 2 when the PR does any of these. These are the areas whe
 - Changes time handling: opening-hours rules, time windows, or `retime.py`.
 - Changes CI or its guards: anything under `.github/`, the pre-push hook, or the Docker `test` stage.
 - Changes more than 400 lines, not counting tests and generated files.
-
-Keep the rounds independent:
-
-- Never pass a round the findings, decisions or fixes from earlier rounds, or your own notes on the PR.
-- The first review's rounds all review the same commit.
-- Write down each round's list as it came back, before you decide anything.
 
 ## 7. Decide each finding
 

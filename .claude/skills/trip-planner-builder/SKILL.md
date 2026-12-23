@@ -82,10 +82,10 @@ Build on the next run after the owner replies OK (or with changes you've folded 
 7. Run the full checks. If a check still fails after three different attempts, or you hit a spec gap about stored trips, reasons or solver correctness, open a draft PR labelled `handoff` with the four handoff headings from AGENTS.md, comment the same on the Linear issue, and stop.
 8. Self-review: start one fresh subagent with only the diff, `AGENTS.md`, `CLAUDE.md` and the issue, and the brief from the reviewer skill's section 6. Add a sixth pass to that brief: check the changed lines for each of the five patterns behind every severe bug the reviewer caught in past builder PRs (Dec 2026 audit of the three repos), and if it finds nothing, return one line per pattern saying what it checked. Fix real findings with tests, decline the rest with a reason.
    - **Deleting or overwriting stored or linked data:** can any path delete, replace or overwrite a saved trip, its stops or data it only links to? (Punchcard #81, Tempo #10.)
-   - **Writing from a stale view:** does a save or replan write what an earlier read or the page saw, instead of the current state, so it can undo another tab's or request's change? (Punchcard #62.)
+   - **Writing from a stale view:** can a save or replan go through when the data has changed since the page or earlier read it is based on, instead of writing nothing and saying so? Re-reading just before the write isn't enough: it must compare what it re-read with what the user saw. (Punchcard #62: Confirm re-read the log and wrote a rebuilt batch the user never saw.)
    - **A destructive endpoint with no check:** can a delete or reset run without the check or confirmation the rest of the app requires? (Tempo #6.)
    - **One saved value that breaks every screen:** can a single saved value (empty, missing, unknown, or from before a migration) make a trip, the plan page or an MCP tool throw? (Punchcard #71.)
-   - **A PR that weakens its own guard:** can the diff edit, skip or delete a check meant to restrict PRs like it, such as the pre-push hook, the Docker `test` stage or anything under `.github/`? (Punchcard #82.)
+   - **A PR that weakens its own guard:** can the diff edit, skip or delete a check meant to restrict PRs like it, such as the pre-push hook, the Docker `test` stage, anything under `.github/`, or the review rules in `.claude/`, AGENTS.md or CLAUDE.md? (Punchcard #82.)
 
 ## 5. Open the PR
 
