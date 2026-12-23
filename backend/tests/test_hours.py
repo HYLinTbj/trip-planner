@@ -110,12 +110,48 @@ def test_sun_offsets():
     assert days("(sunrise+01:00)-(sunset-00:30)", MON) == [((lo + 60, hi - 30),)]
 
 
+def test_open_ended_from_a_sun_time():
+    ((_, sunset),) = days("12:00-sunset", MON)[0]
+    assert days("Mo sunset+; Tu 09:00-11:00", MON, 2) == [((sunset, 1440),), ((540, 660),)]
+    assert days("10:00-12:00,(sunset+01:00)+", MON) == [((600, 720), (sunset + 60, 1440))]
+
+
 @pytest.mark.parametrize("first", [MON + timedelta(days=i) for i in range(7)])
 def test_fallback_rule_reads_the_same_from_any_first_date(first):
     # "|| by appointment" covers only the days the main hours leave closed.
     for i, day in enumerate(days('Mo-Fr 10:00-17:00 || "by appointment"', first, 7)):
         weekday = (first + timedelta(days=i)).weekday()
         assert day == (((600, 1020),) if weekday < 5 else None)
+
+
+@pytest.mark.parametrize("rule, first, expected", [
+    # a holiday and a weekday closure written after the fallback still close the day
+    ('Mo-Fr 10:00-17:00 || "by appointment"; PH off', date(2026, 12, 24),
+     [((600, 1020),), (), None]),
+    ("Mo-Su 10:00-17:00 || unknown; Tu off", MON, [((600, 1020),), (), ((600, 1020),)]),
+    # "off", "unknown" or a note just before the fallback
+    ('Mo-Su 10:00-17:00; Tu off || "call us"', MON, [((600, 1020),), None, ((600, 1020),)]),
+    ("Mo 10:00-17:00; Tu unknown || We 09:00-12:00", MON, [((600, 1020),), None, ((540, 720),)]),
+    ('Mo 10:00-17:00 "ring" || Tu 09:00-12:00', MON, [((600, 1020),), ((540, 720),)]),
+    # the night before doesn't use up the next day's fallback
+    ("Fr,Sa 18:00-02:00 || Su 10:00-16:00", date(2026, 12, 11),
+     [((1080, 1560),), ((0, 120), (1080, 1440)), ((600, 960),)]),
+    ('Fr,Sa 18:00-02:00 || "by appointment"', date(2026, 12, 13), [None]),
+    # the sun leaves the main hours empty, so the fallback applies
+    ("17:00-sunset || 10:00-12:00", MON, [((600, 720),)]),
+    ("Mo 17:00-sunset; Tu 09:00-11:00 || 10:00-12:00", MON, [((600, 720),), ((540, 660),)]),
+    ("Mo-Su 10:00-12:00, Mo 17:00-sunset || unknown", MON, [((600, 720),)] * 2),
+])
+def test_fallback_rules_read_as_a_whole(rule, first, expected):
+    assert days(rule, first, len(expected)) == expected
+
+
+@pytest.mark.parametrize("day", [MON, date(2026, 6, 15)])
+def test_a_morning_sun_time_can_start_or_end_a_night(day):
+    ((sunrise, _),) = days("sunrise-12:00", day)[0]
+    assert days("Mo sunrise-00:00", day) == [((sunrise, 1440),)]
+    assert days("Mo sunrise-02:00", day) == [((sunrise, 1560),)]
+    assert days("Mo 10:00-sunrise", day) == [((600, 1440 + sunrise),)]
 
 
 def test_midnight_sun_is_open_all_day():
@@ -145,6 +181,20 @@ def test_undated_sun_hours_are_a_middling_day():
     assert hi - lo == pytest.approx(12 * 60, abs=20)
     # Shut for part of the year by the sun, but still a place you can visit.
     assert typical_intervals("17:00-sunset", *DENVER, START)[0][0] == 1020
+
+
+@pytest.mark.parametrize("rule, inside", [
+    ("sunset-21:00", 1255), ("(sunset+01:00)-22:00", 1315), ("05:00-sunrise", 305),
+    ("19:30-sunset", 1175),                                 # only in summer
+])
+def test_undated_trip_keeps_places_open_around_the_sun(rule, inside):
+    ((opens, closes),) = typical_intervals(rule, *DENVER, START)
+    assert opens <= inside < closes
+
+
+def test_undated_trip_reads_a_fallback_rule_whole():
+    assert typical_intervals('Mo-Su 10:00-17:00; Tu off || "call us"', *DENVER, START) == (
+        (600, 1020),)
 
 
 @pytest.mark.parametrize("hours, rule", [
