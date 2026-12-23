@@ -146,6 +146,7 @@ Run 3 rounds instead of 2 when the PR does any of these. These are the areas whe
 - Changes a parser of outside input: LLM-output parsing in `backend/app/llm.py`, or grounding (`candidates.py`, `geocode.py`, MCP `add_poi`).
 - Changes time handling: opening-hours rules, time windows, or `retime.py`.
 - Changes CI or its guards: anything under `.github/`, the pre-push hook, or the Docker `test` stage.
+- Changes the review rules themselves: anything under `.claude/`, or AGENTS.md or CLAUDE.md.
 - Changes more than 400 lines, not counting tests and generated files.
 
 ## 7. Decide each finding
