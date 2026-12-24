@@ -47,8 +47,10 @@ _SUN_TIME = re.compile(rf"\(\s*{_EVENT}\s*[+-]\s*\d{{1,2}}:\d{{2}}\s*\)|{_EVENT}
 _OPEN_ENDED = re.compile(rf"({_SUN_TIME.pattern})\s*\+(?!\s*\d)", re.IGNORECASE)
 _CLOCK = re.compile(r"(\d{1,2}):(\d{2})")
 _NEVER = "03:33-03:34"          # stands in for a range the sun leaves empty; _spans drops it
-# An empty range with the state and note that belong to it.
-_NEVER_CLAUSE = re.compile(rf'{_NEVER}(?:\s*(?:open|unknown|off|closed))?(?:\s*"[^"]*")?', re.IGNORECASE)
+# An empty range with its "+" or repeat ("/00:30", "/30").
+_NEVER_RANGE = rf"{_NEVER}(?:\s*\+|\s*/\s*\d{{1,2}}(?::\d{{2}})?)?"
+# The same with the state and note that belong to it.
+_NEVER_CLAUSE = re.compile(rf'{_NEVER_RANGE}(?:\s*(?:open|unknown|off|closed))?(?:\s*"[^"]*")?', re.IGNORECASE)
 # A quoted note, after the text of the same part of the rule.
 _NOTE = re.compile(r'([^;|,"]*)("[^"]*")')
 _MORNING = ("dawn", "sunrise")
@@ -251,7 +253,7 @@ def _with_sun(rule: str, sun: Sun, overnight: set[str]) -> str:
 
     rule = _OPEN_ENDED.sub(clock_start, _TIME_RANGE.sub(clock_range, rule))
     # Next to other hours an empty range adds nothing.
-    return re.sub(rf"(?<=[\d+]),\s*{_NEVER}|{_NEVER}\s*,\s*(?=\d+:)", "", rule)
+    return re.sub(rf"(?<=[\d+]),\s*{_NEVER_RANGE}|{_NEVER_RANGE}\s*,\s*(?=\d+:)", "", rule)
 
 
 def _wall_minute(t: datetime, first: date) -> int:

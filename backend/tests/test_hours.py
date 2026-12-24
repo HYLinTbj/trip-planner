@@ -163,6 +163,12 @@ def test_fallback_rule_reads_the_same_from_any_first_date(first):
     ("Mo-Fr 17:00-sunset off || Mo 10:00-12:00", MON, [((600, 720),)]),
     ("Mo-Fr 17:00-sunset unknown || Mo 10:00-12:00", MON, [((600, 720),)]),
     ("Mo-Su 10:00-12:00, Mo 17:00-sunset || unknown", MON, [((600, 720),)] * 2),
+    # the same with a "+" or a repeat after the empty range
+    ('Mo-Fr 17:00-sunset+; Sa 10:00-12:00 || "x"', MON, [None] * 5 + [((600, 720),), None]),
+    ('Mo-Fr 17:00-sunset/00:30; Sa 10:00-12:00 || "x"', MON, [None] * 5 + [((600, 720),), None]),
+    ("Mo-Fr 17:00-sunset/30 || Mo 10:00-12:00", MON, [((600, 720),), ()]),
+    ('Mo-Fr 17:00-sunset+ open "gate" || Mo 10:00-12:00', MON, [((600, 720),), ()]),
+    ("Mo 17:00-sunset+,10:00-12:00 || Tu 13:00-14:00", MON, [((600, 720),), ((780, 840),), ()]),
 ])
 def test_fallback_rules_read_as_a_whole(rule, first, expected):
     assert days(rule, first, len(expected)) == expected
@@ -219,6 +225,8 @@ def test_undated_trip_reads_a_fallback_rule_whole():
         (600, 1020),)
     assert typical_intervals("Mo-Fr 17:00-sunset open || Sa 10:00-12:00", *DENVER, START) == (
         typical_intervals("Mo-Fr 17:00-sunset || Sa 10:00-12:00", *DENVER, START))
+    assert typical_intervals('Mo-Fr 17:00-sunset+; Sa 10:00-12:00 || "x"', *DENVER, START) == (
+        typical_intervals('Mo-Fr 17:00-sunset; Sa 10:00-12:00 || "x"', *DENVER, START))
     assert typical_intervals('Mo-Su 10:00-17:00; Tu off || "call us"', *DENVER, START) == (
         (600, 1020),)
 
