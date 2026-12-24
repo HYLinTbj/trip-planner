@@ -6,6 +6,9 @@ pydantic>=2.6
 # Solver (step 2): Tourist Trip Design Problem via OR-Tools routing
 ortools>=9.10
 
+# Opening-hours rules (OSM syntax) -> open intervals, offline (HYL-343; hours.py only)
+opening-hours-py>=2.1.6,<3
+
 # MCP server (step 5 phase 2): expose the planner as tools for external AI clients
 mcp>=1.2,<2  # 2.x renamed FastMCP; mcp_server.py needs 1.x (HYL-388)
 
