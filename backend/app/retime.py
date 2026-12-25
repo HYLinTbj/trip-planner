@@ -11,21 +11,23 @@ an approximation masquerade as the real number).
 
 Shift rule: arrivals only ever move LATER (`max` with the planned arrival) — a
 faster-than-planned leg must not pull a stop earlier, because the planned time may
-be a reservation (pin) or sit at a window's opening. The HYL-72 travel buffer
-absorbs drift naturally: each leg leaves at its *planned* leave time (which excludes
-the buffer), so a retimed leg only shows drift once it outgrows travel + buffer.
+be a reservation (pin) or sit at a window's opening. A stop pushed past one opening
+waits for the place's next one that day, as the solver would plan it; with no later
+opening it is a violation. The HYL-72 travel buffer absorbs drift naturally: each leg
+leaves at its *planned* leave time (which excludes the buffer), so a retimed leg only
+shows drift once it outgrows travel + buffer.
 Legs the engine can't re-time (no route at that hour) silently keep their matrix
 value: re-timing is best-effort.
 """
 
-from .models import POI
-from .solver import _window, hhmm_to_min, min_to_hhmm
+from .hours import DayIntervals, visit_starts
+from .solver import hhmm_to_min, min_to_hhmm
 
 
 def retime_plan(
     days: list[dict],
     day_windows: list[tuple[int, int]],
-    pois_by_id: dict[str, POI],
+    poi_windows: dict[str, list[DayIntervals]],
     pins: dict[str, int] | None = None,
     *,
     stop_buffer_min: int = 0,
@@ -41,6 +43,8 @@ def retime_plan(
       "travel_min" and "return_hhmm". A leg is re-queried when its mode is transit:
       `mode_in == "transit"` under the mixed profile, every leg under pure transit
       (no mode_in on the stops).
+    poi_windows: poi id -> its open intervals per day, the same ones the solve used
+      (hours.trip_windows).
     leg_seconds: (a, b, depart_min) -> float | None — travel seconds for one (lat,
       lon) pair departing at `depart_min` minutes from midnight. The engine seam;
       main supplies a closure over valhalla._route_time + the solve's base_url.
@@ -94,15 +98,19 @@ def retime_plan(
                               day_transit and s.get("mode_in", "transit") == "transit")
             arr = max(s["arrival"], leave + leg)
 
-            poi = pois_by_id.get(s["poi_id"])
-            day_close = day_end - s["dwell"]
-            close = _window(poi, day_start, day_end)[1] if poi else day_close
+            opening = poi_windows[s["poi_id"]][di]
+            starts = visit_starts(opening, day_start, day_end, s["dwell"])
+            slot = next(((first, last) for first, last in starts if arr <= last), None)
             violation = None
-            if arr > close:
+            if slot is not None:
+                arr = max(arr, slot[0])
+            else:
                 # "closes" only when the POI's own hours are the binding bound; an
                 # hour-less POI (or one open past the day) really breaks the DAY end.
-                violation = "closes" if close < day_close else "day_end"
-            elif s["poi_id"] in pins and arr > pins[s["poi_id"]]:
+                day_binds = opening is None or (
+                    starts and starts[-1][1] == day_end - s["dwell"])
+                violation = "day_end" if day_binds else "closes"
+            if violation is None and s["poi_id"] in pins and arr > pins[s["poi_id"]]:
                 violation = "pin"
             if violation:
                 violations += 1

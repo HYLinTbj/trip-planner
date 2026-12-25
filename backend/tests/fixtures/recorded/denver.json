@@ -1,0 +1,1011 @@
+{
+ "solver_before": "7b78a5e",
+ "base": {
+  "lat": 39.7539,
+  "lon": -104.9965,
+  "name": "Denver Union Station"
+ },
+ "minutes": {
+  "foot": [
+   [
+    0,
+    27,
+    54,
+    66,
+    60,
+    5,
+    15,
+    5,
+    1203
+   ],
+   [
+    27,
+    0,
+    35,
+    60,
+    61,
+    29,
+    15,
+    29,
+    1221
+   ],
+   [
+    54,
+    35,
+    0,
+    40,
+    43,
+    54,
+    46,
+    58,
+    1254
+   ],
+   [
+    66,
+    60,
+    40,
+    0,
+    15,
+    65,
+    58,
+    69,
+    1263
+   ],
+   [
+    60,
+    61,
+    43,
+    15,
+    0,
+    59,
+    53,
+    64,
+    1257
+   ],
+   [
+    5,
+    29,
+    54,
+    65,
+    59,
+    0,
+    17,
+    7,
+    1204
+   ],
+   [
+    15,
+    15,
+    46,
+    58,
+    53,
+    17,
+    0,
+    15,
+    1213
+   ],
+   [
+    5,
+    29,
+    58,
+    69,
+    64,
+    7,
+    15,
+    0,
+    1202
+   ],
+   [
+    1203,
+    1221,
+    1254,
+    1263,
+    1257,
+    1204,
+    1213,
+    1202,
+    0
+   ]
+  ],
+  "car": [
+   [
+    0,
+    4,
+    8,
+    11,
+    11,
+    1,
+    2,
+    2,
+    74
+   ],
+   [
+    5,
+    0,
+    6,
+    9,
+    8,
+    5,
+    4,
+    5,
+    78
+   ],
+   [
+    9,
+    6,
+    0,
+    6,
+    5,
+    9,
+    8,
+    10,
+    83
+   ],
+   [
+    12,
+    9,
+    5,
+    0,
+    3,
+    12,
+    10,
+    13,
+    78
+   ],
+   [
+    10,
+    8,
+    4,
+    3,
+    0,
+    10,
+    9,
+    11,
+    79
+   ],
+   [
+    1,
+    5,
+    9,
+    11,
+    11,
+    0,
+    3,
+    2,
+    74
+   ],
+   [
+    3,
+    3,
+    6,
+    9,
+    9,
+    3,
+    0,
+    4,
+    77
+   ],
+   [
+    2,
+    5,
+    9,
+    12,
+    13,
+    3,
+    3,
+    0,
+    76
+   ],
+   [
+    77,
+    80,
+    84,
+    80,
+    81,
+    77,
+    79,
+    79,
+    0
+   ]
+  ],
+  "transit": [
+   [
+    0,
+    26,
+    48,
+    49,
+    57,
+    1,
+    12,
+    2,
+    1000000
+   ],
+   [
+    25,
+    0,
+    33,
+    55,
+    55,
+    27,
+    13,
+    26,
+    1000000
+   ],
+   [
+    59,
+    35,
+    0,
+    35,
+    42,
+    60,
+    46,
+    60,
+    1000000
+   ],
+   [
+    41,
+    44,
+    28,
+    0,
+    11,
+    47,
+    47,
+    37,
+    1000000
+   ],
+   [
+    56,
+    44,
+    38,
+    10,
+    0,
+    62,
+    49,
+    52,
+    1000000
+   ],
+   [
+    1,
+    27,
+    48,
+    49,
+    58,
+    0,
+    15,
+    4,
+    1000000
+   ],
+   [
+    12,
+    13,
+    41,
+    63,
+    63,
+    15,
+    0,
+    12,
+    1000000
+   ],
+   [
+    1,
+    28,
+    48,
+    46,
+    60,
+    5,
+    12,
+    0,
+    1000000
+   ],
+   [
+    1000000,
+    1000000,
+    1000000,
+    1000000,
+    1000000,
+    1000000,
+    1000000,
+    1000000,
+    0
+   ]
+  ]
+ },
+ "trips": [
+  {
+   "name": "same hours every day",
+   "profile": "foot",
+   "start_date": null,
+   "days": 3,
+   "window": [
+    540,
+    1140
+   ],
+   "places": [
+    {
+     "id": "denver-art-museum",
+     "name": "Denver Art Museum",
+     "lat": 39.7372,
+     "lon": -104.9893,
+     "dwell_min": 90,
+     "importance": 0.8,
+     "hours": {
+      "default": {
+       "open": "10:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "botanic-gardens",
+     "name": "Denver Botanic Gardens",
+     "lat": 39.732,
+     "lon": -104.9609,
+     "dwell_min": 75,
+     "importance": 0.7,
+     "hours": {
+      "default": {
+       "open": "09:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "nature-science",
+     "name": "Museum of Nature & Science",
+     "lat": 39.7475,
+     "lon": -104.9426,
+     "dwell_min": 120,
+     "importance": 0.75,
+     "hours": {
+      "default": {
+       "open": "09:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "denver-zoo",
+     "name": "Denver Zoo",
+     "lat": 39.7503,
+     "lon": -104.9512,
+     "dwell_min": 120,
+     "importance": 0.65,
+     "hours": {
+      "default": {
+       "open": "09:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "coors-field",
+     "name": "Coors Field",
+     "lat": 39.7559,
+     "lon": -104.9942,
+     "dwell_min": 60,
+     "importance": 0.6,
+     "hours": null
+    },
+    {
+     "id": "sixteenth-street-mall",
+     "name": "16th Street Mall",
+     "lat": 39.746,
+     "lon": -104.992,
+     "dwell_min": 60,
+     "importance": 0.7,
+     "hours": null
+    },
+    {
+     "id": "union-station",
+     "name": "Denver Union Station",
+     "lat": 39.7539,
+     "lon": -104.9998,
+     "dwell_min": 45,
+     "importance": 0.6,
+     "hours": null
+    },
+    {
+     "id": "estes-park",
+     "name": "Estes Park",
+     "lat": 40.377282271309,
+     "lon": -105.52488327026369,
+     "dwell_min": 60,
+     "importance": 0.6,
+     "hours": null
+    }
+   ],
+   "before": {
+    "stops": 7,
+    "travel_min": 235
+   }
+  },
+  {
+   "name": "closed days, Monday to Wednesday",
+   "profile": "foot",
+   "start_date": "2027-03-01",
+   "days": 3,
+   "window": [
+    540,
+    1140
+   ],
+   "places": [
+    {
+     "id": "denver-art-museum",
+     "name": "Denver Art Museum",
+     "lat": 39.7372,
+     "lon": -104.9893,
+     "dwell_min": 90,
+     "importance": 0.8,
+     "hours": {
+      "tue": {
+       "open": "10:00",
+       "close": "17:00"
+      },
+      "wed": {
+       "open": "10:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "botanic-gardens",
+     "name": "Denver Botanic Gardens",
+     "lat": 39.732,
+     "lon": -104.9609,
+     "dwell_min": 75,
+     "importance": 0.7,
+     "hours": {
+      "mon": {
+       "open": "09:00",
+       "close": "17:00"
+      },
+      "wed": {
+       "open": "09:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "nature-science",
+     "name": "Museum of Nature & Science",
+     "lat": 39.7475,
+     "lon": -104.9426,
+     "dwell_min": 120,
+     "importance": 0.75,
+     "hours": {
+      "mon": {
+       "open": "09:00",
+       "close": "17:00"
+      },
+      "tue": {
+       "open": "09:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "denver-zoo",
+     "name": "Denver Zoo",
+     "lat": 39.7503,
+     "lon": -104.9512,
+     "dwell_min": 120,
+     "importance": 0.65,
+     "hours": {
+      "tue": {
+       "open": "09:00",
+       "close": "17:00"
+      },
+      "wed": {
+       "open": "09:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "coors-field",
+     "name": "Coors Field",
+     "lat": 39.7559,
+     "lon": -104.9942,
+     "dwell_min": 60,
+     "importance": 0.6,
+     "hours": null
+    },
+    {
+     "id": "sixteenth-street-mall",
+     "name": "16th Street Mall",
+     "lat": 39.746,
+     "lon": -104.992,
+     "dwell_min": 60,
+     "importance": 0.7,
+     "hours": null
+    },
+    {
+     "id": "union-station",
+     "name": "Denver Union Station",
+     "lat": 39.7539,
+     "lon": -104.9998,
+     "dwell_min": 45,
+     "importance": 0.6,
+     "hours": null
+    },
+    {
+     "id": "estes-park",
+     "name": "Estes Park",
+     "lat": 40.377282271309,
+     "lon": -105.52488327026369,
+     "dwell_min": 60,
+     "importance": 0.6,
+     "hours": null
+    }
+   ],
+   "before": {
+    "stops": 7,
+    "travel_min": 274
+   }
+  },
+  {
+   "name": "same hours every day",
+   "profile": "car",
+   "start_date": null,
+   "days": 3,
+   "window": [
+    540,
+    1140
+   ],
+   "places": [
+    {
+     "id": "denver-art-museum",
+     "name": "Denver Art Museum",
+     "lat": 39.7372,
+     "lon": -104.9893,
+     "dwell_min": 90,
+     "importance": 0.8,
+     "hours": {
+      "default": {
+       "open": "10:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "botanic-gardens",
+     "name": "Denver Botanic Gardens",
+     "lat": 39.732,
+     "lon": -104.9609,
+     "dwell_min": 75,
+     "importance": 0.7,
+     "hours": {
+      "default": {
+       "open": "09:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "nature-science",
+     "name": "Museum of Nature & Science",
+     "lat": 39.7475,
+     "lon": -104.9426,
+     "dwell_min": 120,
+     "importance": 0.75,
+     "hours": {
+      "default": {
+       "open": "09:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "denver-zoo",
+     "name": "Denver Zoo",
+     "lat": 39.7503,
+     "lon": -104.9512,
+     "dwell_min": 120,
+     "importance": 0.65,
+     "hours": {
+      "default": {
+       "open": "09:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "coors-field",
+     "name": "Coors Field",
+     "lat": 39.7559,
+     "lon": -104.9942,
+     "dwell_min": 60,
+     "importance": 0.6,
+     "hours": null
+    },
+    {
+     "id": "sixteenth-street-mall",
+     "name": "16th Street Mall",
+     "lat": 39.746,
+     "lon": -104.992,
+     "dwell_min": 60,
+     "importance": 0.7,
+     "hours": null
+    },
+    {
+     "id": "union-station",
+     "name": "Denver Union Station",
+     "lat": 39.7539,
+     "lon": -104.9998,
+     "dwell_min": 45,
+     "importance": 0.6,
+     "hours": null
+    },
+    {
+     "id": "estes-park",
+     "name": "Estes Park",
+     "lat": 40.377282271309,
+     "lon": -105.52488327026369,
+     "dwell_min": 60,
+     "importance": 0.6,
+     "hours": null
+    }
+   ],
+   "before": {
+    "stops": 8,
+    "travel_min": 185
+   }
+  },
+  {
+   "name": "closed days, Monday to Wednesday",
+   "profile": "car",
+   "start_date": "2027-03-01",
+   "days": 3,
+   "window": [
+    540,
+    1140
+   ],
+   "places": [
+    {
+     "id": "denver-art-museum",
+     "name": "Denver Art Museum",
+     "lat": 39.7372,
+     "lon": -104.9893,
+     "dwell_min": 90,
+     "importance": 0.8,
+     "hours": {
+      "tue": {
+       "open": "10:00",
+       "close": "17:00"
+      },
+      "wed": {
+       "open": "10:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "botanic-gardens",
+     "name": "Denver Botanic Gardens",
+     "lat": 39.732,
+     "lon": -104.9609,
+     "dwell_min": 75,
+     "importance": 0.7,
+     "hours": {
+      "mon": {
+       "open": "09:00",
+       "close": "17:00"
+      },
+      "wed": {
+       "open": "09:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "nature-science",
+     "name": "Museum of Nature & Science",
+     "lat": 39.7475,
+     "lon": -104.9426,
+     "dwell_min": 120,
+     "importance": 0.75,
+     "hours": {
+      "mon": {
+       "open": "09:00",
+       "close": "17:00"
+      },
+      "tue": {
+       "open": "09:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "denver-zoo",
+     "name": "Denver Zoo",
+     "lat": 39.7503,
+     "lon": -104.9512,
+     "dwell_min": 120,
+     "importance": 0.65,
+     "hours": {
+      "tue": {
+       "open": "09:00",
+       "close": "17:00"
+      },
+      "wed": {
+       "open": "09:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "coors-field",
+     "name": "Coors Field",
+     "lat": 39.7559,
+     "lon": -104.9942,
+     "dwell_min": 60,
+     "importance": 0.6,
+     "hours": null
+    },
+    {
+     "id": "sixteenth-street-mall",
+     "name": "16th Street Mall",
+     "lat": 39.746,
+     "lon": -104.992,
+     "dwell_min": 60,
+     "importance": 0.7,
+     "hours": null
+    },
+    {
+     "id": "union-station",
+     "name": "Denver Union Station",
+     "lat": 39.7539,
+     "lon": -104.9998,
+     "dwell_min": 45,
+     "importance": 0.6,
+     "hours": null
+    },
+    {
+     "id": "estes-park",
+     "name": "Estes Park",
+     "lat": 40.377282271309,
+     "lon": -105.52488327026369,
+     "dwell_min": 60,
+     "importance": 0.6,
+     "hours": null
+    }
+   ],
+   "before": {
+    "stops": 8,
+    "travel_min": 191
+   }
+  },
+  {
+   "name": "same hours every day",
+   "profile": "transit",
+   "start_date": null,
+   "days": 3,
+   "window": [
+    540,
+    1140
+   ],
+   "places": [
+    {
+     "id": "denver-art-museum",
+     "name": "Denver Art Museum",
+     "lat": 39.7372,
+     "lon": -104.9893,
+     "dwell_min": 90,
+     "importance": 0.8,
+     "hours": {
+      "default": {
+       "open": "10:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "botanic-gardens",
+     "name": "Denver Botanic Gardens",
+     "lat": 39.732,
+     "lon": -104.9609,
+     "dwell_min": 75,
+     "importance": 0.7,
+     "hours": {
+      "default": {
+       "open": "09:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "nature-science",
+     "name": "Museum of Nature & Science",
+     "lat": 39.7475,
+     "lon": -104.9426,
+     "dwell_min": 120,
+     "importance": 0.75,
+     "hours": {
+      "default": {
+       "open": "09:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "denver-zoo",
+     "name": "Denver Zoo",
+     "lat": 39.7503,
+     "lon": -104.9512,
+     "dwell_min": 120,
+     "importance": 0.65,
+     "hours": {
+      "default": {
+       "open": "09:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "coors-field",
+     "name": "Coors Field",
+     "lat": 39.7559,
+     "lon": -104.9942,
+     "dwell_min": 60,
+     "importance": 0.6,
+     "hours": null
+    },
+    {
+     "id": "sixteenth-street-mall",
+     "name": "16th Street Mall",
+     "lat": 39.746,
+     "lon": -104.992,
+     "dwell_min": 60,
+     "importance": 0.7,
+     "hours": null
+    },
+    {
+     "id": "union-station",
+     "name": "Denver Union Station",
+     "lat": 39.7539,
+     "lon": -104.9998,
+     "dwell_min": 45,
+     "importance": 0.6,
+     "hours": null
+    },
+    {
+     "id": "estes-park",
+     "name": "Estes Park",
+     "lat": 40.377282271309,
+     "lon": -105.52488327026369,
+     "dwell_min": 60,
+     "importance": 0.6,
+     "hours": null
+    }
+   ],
+   "before": {
+    "stops": 7,
+    "travel_min": 190
+   }
+  },
+  {
+   "name": "closed days, Monday to Wednesday",
+   "profile": "transit",
+   "start_date": "2027-03-01",
+   "days": 3,
+   "window": [
+    540,
+    1140
+   ],
+   "places": [
+    {
+     "id": "denver-art-museum",
+     "name": "Denver Art Museum",
+     "lat": 39.7372,
+     "lon": -104.9893,
+     "dwell_min": 90,
+     "importance": 0.8,
+     "hours": {
+      "tue": {
+       "open": "10:00",
+       "close": "17:00"
+      },
+      "wed": {
+       "open": "10:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "botanic-gardens",
+     "name": "Denver Botanic Gardens",
+     "lat": 39.732,
+     "lon": -104.9609,
+     "dwell_min": 75,
+     "importance": 0.7,
+     "hours": {
+      "mon": {
+       "open": "09:00",
+       "close": "17:00"
+      },
+      "wed": {
+       "open": "09:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "nature-science",
+     "name": "Museum of Nature & Science",
+     "lat": 39.7475,
+     "lon": -104.9426,
+     "dwell_min": 120,
+     "importance": 0.75,
+     "hours": {
+      "mon": {
+       "open": "09:00",
+       "close": "17:00"
+      },
+      "tue": {
+       "open": "09:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "denver-zoo",
+     "name": "Denver Zoo",
+     "lat": 39.7503,
+     "lon": -104.9512,
+     "dwell_min": 120,
+     "importance": 0.65,
+     "hours": {
+      "tue": {
+       "open": "09:00",
+       "close": "17:00"
+      },
+      "wed": {
+       "open": "09:00",
+       "close": "17:00"
+      }
+     }
+    },
+    {
+     "id": "coors-field",
+     "name": "Coors Field",
+     "lat": 39.7559,
+     "lon": -104.9942,
+     "dwell_min": 60,
+     "importance": 0.6,
+     "hours": null
+    },
+    {
+     "id": "sixteenth-street-mall",
+     "name": "16th Street Mall",
+     "lat": 39.746,
+     "lon": -104.992,
+     "dwell_min": 60,
+     "importance": 0.7,
+     "hours": null
+    },
+    {
+     "id": "union-station",
+     "name": "Denver Union Station",
+     "lat": 39.7539,
+     "lon": -104.9998,
+     "dwell_min": 45,
+     "importance": 0.6,
+     "hours": null
+    },
+    {
+     "id": "estes-park",
+     "name": "Estes Park",
+     "lat": 40.377282271309,
+     "lon": -105.52488327026369,
+     "dwell_min": 60,
+     "importance": 0.6,
+     "hours": null
+    }
+   ],
+   "before": {
+    "stops": 7,
+    "travel_min": 215
+   }
+  }
+ ]
+}
