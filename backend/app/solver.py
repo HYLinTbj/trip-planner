@@ -245,6 +245,13 @@ def plan_trip(
     routing.AddDimensionWithVehicleTransitAndCapacity(
         time_idxs, DAY, [v * DAY + de for v, (_, de) in enumerate(day_windows)], False, "Time")
     time_dim = routing.GetDimensionOrDie("Time")
+    # The same day once more, on a time-of-day clock without gaps. It rules out nothing the
+    # Time dimension allows. The search's quick route check seems not to see gaps cut into
+    # Time, so on that alone it tries thousands of routes that arrive after closing, and
+    # ends up with fewer stops.
+    routing.AddDimensionWithVehicleTransitAndCapacity(
+        time_idxs, DAY, [de for _, de in day_windows], False, "Clock")
+    clock_dim = routing.GetDimensionOrDie("Clock")
 
     if balance and num_days > 1:
         # Balance the *number of stops* across days, so we don't get a marathon
@@ -264,6 +271,8 @@ def plan_trip(
         # start and end cumul (the end bound is what closes a short day).
         time_dim.CumulVar(routing.Start(v)).SetRange(v * DAY + ds_v, v * DAY + de_v)
         time_dim.CumulVar(routing.End(v)).SetRange(v * DAY + ds_v, v * DAY + de_v)
+        clock_dim.CumulVar(routing.Start(v)).SetRange(ds_v, de_v)
+        clock_dim.CumulVar(routing.End(v)).SetRange(ds_v, de_v)
 
     for k, poi in enumerate(active):
         node = n_anchor + k
@@ -276,6 +285,12 @@ def plan_trip(
         for (_, last), (first, _) in zip(spans, spans[1:]):
             if first > last + 1:
                 arrival.RemoveInterval(last + 1, first - 1)
+        clock_dim.CumulVar(index).SetRange(min(first % DAY for first, _ in spans),
+                                           max(last % DAY for _, last in spans))
+        # The days it can land on, spelled out for that same quick check (-1 = left out).
+        open_days = sorted({first // DAY for first, _ in spans})
+        if len(open_days) < num_days:
+            routing.VehicleVar(index).SetValues([-1] + open_days)
 
         if poi.id not in mandatory:  # locked-in POIs must be visited → no disjunction
             routing.AddDisjunction([index], int(poi.importance * IMPORTANCE_SCALE))

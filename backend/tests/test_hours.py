@@ -262,7 +262,7 @@ def test_trip_windows_follow_each_date():
     pois = [make_poi("known", lat=DENVER[0], lon=DENVER[1],
                      hours={"tue": {"open": "10:00", "close": "17:00"}}),
             make_poi("unknown")]
-    assert trip_windows(pois, [date(2026, 12, 7), date(2026, 12, 8)], 2) == {
+    assert trip_windows(pois, [date(2027, 3, 1), date(2027, 3, 2)], 2) == {
         "known": [(), ((600, 1020),)], "unknown": [None, None]}
 
 

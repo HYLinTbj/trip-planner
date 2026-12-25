@@ -10,6 +10,9 @@ Tiny hand-built matrices solve instantly, so every plan uses time_limit_s=1. Day
 09:00-19:00 (540-1140 minutes from midnight) unless a case needs otherwise.
 """
 
+import math
+import random
+
 import pytest
 
 from app import solver as solver_module
@@ -624,16 +627,29 @@ def test_many_places_still_get_a_full_plan():
     assert len(_arrivals(res)) >= 21
 
 
+@pytest.mark.parametrize("seed, stops", [(6, 18), (14, 18)])
+def test_crowded_trip_keeps_as_many_stops_as_before_one_clock(seed, stops):
+    # Twenty places, all open 09:00-17:00, compete for 3 days that end at 19:00. The stop
+    # counts are the solver's from before HYL-345 (commit 7b78a5e). A search that only finds
+    # out late that a place has closed plans one stop fewer. Other seeds show it too,
+    # but these two also pass on a machine three times slower.
+    r = random.Random(seed)
+    spots = [(30, 30)] * 6 + [(r.uniform(0, 60), r.uniform(0, 60)) for _ in range(20)]
+    m = [[round(math.dist(a, b)) for b in spots] for a in spots]
+    pois = [make_poi(f"p{i}", dwell_min=r.choice([45, 60, 90]), importance=r.choice([.3, .5, .7, .9]))
+            for i in range(20)]
+    res = plan_trip(pois, m, [(0, 1), (2, 3), (4, 5)], uniform_windows(3), time_limit_s=2,
+                    balance=5, poi_windows={p.id: [((540, 1020),)] * 3 for p in pois})
+    assert len(_arrivals(res)) >= stops
+
+
 def test_a_search_that_finds_nothing_is_not_an_empty_plan(monkeypatch):
-    # Take the per-day cap away to make the search run out of time. OR-Tools then offers
-    # "drop everything", which a re-optimize would save over the trip.
-    model = solver_module.pywrapcp.RoutingModel
-    monkeypatch.setattr(model, "AddDimensionWithVehicleTransitAndCapacity",
-                        lambda self, transits, slack, caps, fixed, name:
-                        self.AddDimensionWithVehicleTransits(transits, slack, max(caps), fixed, name))
-    pois, m, anchors, openings = _thirty_places()
-    res = plan_trip(pois, m, anchors, uniform_windows(3), time_limit_s=1, balance=5,
-                    poi_windows=openings)
+    # When OR-Tools runs out of time before its first plan it offers "drop everything",
+    # which a re-optimize would save over the trip. Its count of plans found is then 0.
+    monkeypatch.setattr(solver_module.pywrapcp.Solver, "Solutions", lambda self: 0)
+    pois = [make_poi("a"), make_poi("b")]
+    anchors, win, m = base_line(1, [1, 2])
+    res = plan_trip(pois, m, anchors, win, time_limit_s=1)
     assert res["feasible"] is False and "Ran out of time" in res["reason"]
     assert res["days"] == []
 

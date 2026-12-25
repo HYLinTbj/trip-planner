@@ -294,7 +294,7 @@ def test_replan_day_route_mode(db, monkeypatch):
 
 # --- HYL-97: per-weekday opening hours -----------------------------------------
 
-MON_TUE = [date(2026, 12, 7), date(2026, 12, 8)]
+MON_TUE = [date(2027, 3, 1), date(2027, 3, 2)]
 
 
 def test_weekday_closed_day_shifts_poi_to_open_day():
@@ -323,7 +323,7 @@ def test_weekday_specific_hours_bound_arrival_per_day():
                                  "sat": {"open": "15:00", "close": "17:00"}})]
     day_anchors, windows, matrix = base_line(2, [1.0])
     res = plan_trip(pois, matrix, day_anchors, windows, 1,
-                    poi_windows=trip_windows(pois, [date(2026, 12, 7), date(2026, 12, 12)], 2))
+                    poi_windows=trip_windows(pois, [date(2027, 3, 1), date(2027, 3, 6)], 2))
     assert res["feasible"] is True
     placed = [(d_i, s) for d_i, d in enumerate(res["days"]) for s in d["stops"]]
     assert len(placed) == 1
@@ -350,11 +350,11 @@ def _set_hours(db, poi_id, hours):
 
 
 def test_replan_on_day_three_uses_day_threes_hours(db, monkeypatch):
-    # Mon Dec 7 to Wed Dec 9. Alpha opens 16:00 on Wednesdays, bravo is closed then: a
+    # Mon Mar 1 to Wed Mar 3. Alpha opens 16:00 on Wednesdays, bravo is closed then: a
     # replan of day 3 must read Wednesday, not the trip's first day.
     monkeypatch.setattr(main, "get_matrix_min", _zero_matrix)
     empty = {"stops": [], "return_hhmm": "09:00", "travel_min": 0, "buffer_min": 0}
-    tid = _base_trip(db, days=3, start_date=date(2026, 12, 7), stops=[])["id"]
+    tid = _base_trip(db, days=3, start_date=date(2027, 3, 1), stops=[])["id"]
     t = store.get_trip(tid, db)
     day3 = {**empty, "stops": [_stop("alpha", 600), _stop("bravo", 700)]}
     store.replace_trip_result(t, {**t.result, "days": [empty, empty, day3]}, db)

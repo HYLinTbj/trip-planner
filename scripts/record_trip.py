@@ -34,7 +34,7 @@ SOLVER_BEFORE = "7b78a5e"        # main just before HYL-345
 PROFILES = ("foot", "car", "transit")
 DAYS = 3
 WINDOW = (540, 1140)             # 09:00-19:00
-START_DATE = "2026-12-07"        # a Monday, so the weekday keys below are mon, tue, wed
+START_DATE = "2027-03-01"        # a made-up trip on a Monday, so the weekday keys below are mon, tue, wed
 WEEKDAYS = ("mon", "tue", "wed")
 
 
