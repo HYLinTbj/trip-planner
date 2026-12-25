@@ -12,9 +12,10 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app import main, store
+from app import main, models_db, store
 from app.db import Base
-from app.models import Lock, POICreate
+from app.hours import trip_windows
+from app.models import Hours, Lock, POICreate
 from app.solver import min_to_hhmm, plan_trip
 from tests.conftest import base_line, make_poi
 
@@ -293,11 +294,14 @@ def test_replan_day_route_mode(db, monkeypatch):
 
 # --- HYL-97: per-weekday opening hours -----------------------------------------
 
+MON_TUE = [date(2026, 12, 7), date(2026, 12, 8)]
+
+
 def test_weekday_closed_day_shifts_poi_to_open_day():
     # Curated per-weekday with no "mon" and no "default" = closed Monday.
     pois = [make_poi("m", hours={"tue": {"open": "09:00", "close": "17:00"}})]
     day_anchors, windows, matrix = base_line(2, [1.0])
-    res = plan_trip(pois, matrix, day_anchors, windows, 1, day_hour_keys=["mon", "tue"])
+    res = plan_trip(pois, matrix, day_anchors, windows, 1, poi_windows=trip_windows(pois, MON_TUE, 2))
     assert res["feasible"] is True
     assert [len(d["stops"]) for d in res["days"]] == [0, 1]
 
@@ -307,7 +311,7 @@ def test_weekday_day_lock_on_closed_day_is_infeasible():
     day_anchors, windows, matrix = base_line(2, [1.0])
     res = plan_trip(pois, matrix, day_anchors, windows, 1,
                     locks=[Lock(poi_id="m", type="day", day=0)],
-                    day_hour_keys=["mon", "tue"])
+                    poi_windows=trip_windows(pois, MON_TUE, 2))
     assert res["feasible"] is False
     assert "m" in res["reason"]
 
@@ -318,7 +322,8 @@ def test_weekday_specific_hours_bound_arrival_per_day():
     pois = [make_poi("m", hours={"mon": {"open": "09:00", "close": "11:00"},
                                  "sat": {"open": "15:00", "close": "17:00"}})]
     day_anchors, windows, matrix = base_line(2, [1.0])
-    res = plan_trip(pois, matrix, day_anchors, windows, 1, day_hour_keys=["mon", "sat"])
+    res = plan_trip(pois, matrix, day_anchors, windows, 1,
+                    poi_windows=trip_windows(pois, [date(2026, 12, 7), date(2026, 12, 12)], 2))
     assert res["feasible"] is True
     placed = [(d_i, s) for d_i, d in enumerate(res["days"]) for s in d["stops"]]
     assert len(placed) == 1
@@ -327,13 +332,47 @@ def test_weekday_specific_hours_bound_arrival_per_day():
     assert lo <= s["arrival"] <= hi
 
 
-def test_no_day_hour_keys_keeps_default_behavior():
-    # Undated solve: the "default" entry governs every day, weekday keys are ignored.
+def test_undated_trip_uses_the_most_common_day():
+    # Undated solve: "default" covers six days a week, so it governs every trip day.
     pois = [make_poi("m", hours={"default": {"open": "09:00", "close": "17:00"},
                                  "sun": {"open": "12:00", "close": "13:00"}})]
     day_anchors, windows, matrix = base_line(1, [1.0])
-    res = plan_trip(pois, matrix, day_anchors, windows, 1)
+    openings = trip_windows(pois, None, 1)
+    assert openings == {"m": [((540, 1020),)]}
+    res = plan_trip(pois, matrix, day_anchors, windows, 1, poi_windows=openings)
     assert res["feasible"] is True and len(res["days"][0]["stops"]) == 1
+
+
+def _set_hours(db, poi_id, hours):
+    row = db.get(models_db.POI, ("denver", poi_id))
+    row.hours = {k: Hours(open=o, close=c).model_dump() for k, (o, c) in hours.items()}
+    db.commit()
+
+
+def test_replan_on_day_three_uses_day_threes_hours(db, monkeypatch):
+    # Mon Dec 7 to Wed Dec 9. Alpha opens 16:00 on Wednesdays, bravo is closed then: a
+    # replan of day 3 must read Wednesday, not the trip's first day.
+    monkeypatch.setattr(main, "get_matrix_min", _zero_matrix)
+    empty = {"stops": [], "return_hhmm": "09:00", "travel_min": 0, "buffer_min": 0}
+    tid = _base_trip(db, days=3, start_date=date(2026, 12, 7), stops=[])["id"]
+    t = store.get_trip(tid, db)
+    day3 = {**empty, "stops": [_stop("alpha", 600), _stop("bravo", 700)]}
+    store.replace_trip_result(t, {**t.result, "days": [empty, empty, day3]}, db)
+    _set_hours(db, "alpha", {"default": ("09:00", "18:00"), "wed": ("16:00", "18:00")})
+    _set_hours(db, "bravo", {"mon": ("09:00", "18:00"), "tue": ("09:00", "18:00")})
+    out = main.replan_day(tid, main.ReplanDayRequest(day_index=2, now="12:00"), db=db)
+    assert [(s["poi_id"], s["arrival"]) for s in out["days"][2]["stops"]] == [("alpha", 960)]
+    assert [d["poi_id"] for d in out["dropped"]] == ["bravo"]
+
+
+def test_reoptimize_follows_the_trips_dates(db, monkeypatch):
+    # Thu Dec 24 to Sat Dec 26: alpha opens on Saturdays only, so it can only be day 3.
+    monkeypatch.setattr(main, "get_matrix_min", _zero_matrix)
+    tid = _base_trip(db, days=3, start_date=date(2026, 12, 24))["id"]
+    _set_hours(db, "alpha", {"sat": ("10:00", "17:00")})
+    out = main.reoptimize_trip(tid, time_limit=1, db=db)
+    day_of = {s["poi_id"]: i for i, d in enumerate(out["days"]) for s in d["stops"]}
+    assert day_of["alpha"] == 2
 
 
 # --- HYL-98: ICS export ---------------------------------------------------------

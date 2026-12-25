@@ -10,9 +10,12 @@ Tiny hand-built matrices solve instantly, so every plan uses time_limit_s=1. Day
 09:00-19:00 (540-1140 minutes from midnight) unless a case needs otherwise.
 """
 
+import pytest
+
+from app.hours import trip_windows, visit_starts
 from app.matrix import inflate_travel
 from app.models import Lock
-from app.solver import _window, hhmm_to_min, min_to_hhmm, plan_trip
+from app.solver import hhmm_to_min, min_to_hhmm, plan_trip
 from tests.conftest import base_line, make_poi, matrix_from_positions, uniform_windows
 
 DAY_START, DAY_END = 540, 1140  # 09:00 - 19:00
@@ -37,25 +40,26 @@ def test_hhmm_round_trip():
         assert min_to_hhmm(hhmm_to_min(s)) == s
 
 
-# --- _window -----------------------------------------------------------------
+# --- visit_starts ------------------------------------------------------------
 
-def test_window_no_hours_uses_day_bounds():
-    low, high = _window(make_poi("a", dwell_min=60), DAY_START, DAY_END)
-    assert low == 540
-    assert high == 1140 - 60
+def test_unknown_hours_use_day_bounds():
+    assert visit_starts(None, DAY_START, DAY_END, 60) == [(540, 1080)]
 
 
-def test_window_with_hours_clamps_to_opening():
-    p = make_poi("a", dwell_min=30, hours={"default": {"open": "10:00", "close": "16:00"}})
-    low, high = _window(p, DAY_START, DAY_END)
-    assert low == 600                 # max(open 600, day 540)
-    assert high == 960 - 30           # min(close 960, day 1140) - dwell
+def test_hours_clamp_to_opening_and_day():
+    assert visit_starts(((600, 960),), DAY_START, DAY_END, 30) == [(600, 930)]
+    assert visit_starts(((0, 1440),), DAY_START, DAY_END, 30) == [(540, 1110)]
 
 
-def test_window_infeasible_when_dwell_exceeds_opening_span():
-    p = make_poi("a", dwell_min=60, hours={"default": {"open": "09:00", "close": "09:10"}})
-    low, high = _window(p, DAY_START, DAY_END)
-    assert high < low                 # signals "can't fit" to plan_trip
+def test_no_start_when_closed_or_dwell_exceeds_opening():
+    assert visit_starts((), DAY_START, DAY_END, 60) == []
+    assert visit_starts(((540, 550),), DAY_START, DAY_END, 60) == []
+
+
+def test_each_opening_gives_its_own_starts():
+    # A lunch closure: a visit may not run into it, and a sliver too short is no start.
+    day = ((540, 720), (840, 870), (900, 1500))
+    assert visit_starts(day, DAY_START, DAY_END, 60) == [(540, 660), (900, 1080)]
 
 
 # --- basic solve (single base, uniform windows) ------------------------------
@@ -106,7 +110,7 @@ def test_auto_dropped_when_opening_too_short():
         make_poi("tiny", dwell_min=60, hours={"default": {"open": "09:00", "close": "09:10"}}),
     ]
     anchors, win, m = base_line(1, [1, 2])
-    res = plan_trip(pois, m, anchors, win, time_limit_s=1)
+    res = plan_trip(pois, m, anchors, win, time_limit_s=1, poi_windows=trip_windows(pois, None, 1))
     assert res["feasible"] is True
     assert res["auto_dropped"] == ["tiny"]
     visited = {s["poi_id"] for d in res["days"] for s in d["stops"]}
@@ -175,7 +179,8 @@ def test_infeasible_include_unfittable_poi():
     ]
     anchors, win, m = base_line(1, [1, 2])
     res = plan_trip(pois, m, anchors, win, time_limit_s=1,
-                    locks=[Lock(poi_id="tiny", type="include")])
+                    locks=[Lock(poi_id="tiny", type="include")],
+                    poi_windows=trip_windows(pois, None, 1))
     assert res["feasible"] is False
     assert "tiny" in res["reason"]
     assert res["days"] == []
@@ -255,7 +260,8 @@ def test_per_day_poi_lands_on_the_day_whose_window_fits():
     # "m" opens 10:00-12:00 (dwell 60): fits day 0 (09-19) but not day 1 (14-18).
     pois = [make_poi("m", dwell_min=60, hours={"default": {"open": "10:00", "close": "12:00"}})]
     anchors, _, m = base_line(2, [1])
-    res = plan_trip(pois, m, anchors, [(540, 1140), (840, 1080)], time_limit_s=1)
+    res = plan_trip(pois, m, anchors, [(540, 1140), (840, 1080)], time_limit_s=1,
+                    poi_windows=trip_windows(pois, None, 2))
     assert res["feasible"] is True
     day_of = {s["poi_id"]: di for di, d in enumerate(res["days"]) for s in d["stops"]}
     assert day_of["m"] == 0
@@ -368,7 +374,8 @@ def test_stop_buffer_does_not_shrink_opening_window():
     # — unlike bumping dwell, which would auto-drop it. So 'm' is still visited.
     pois = [make_poi("m", dwell_min=60, hours={"default": {"open": "09:00", "close": "10:00"}})]
     anchors, win, m = base_line(1, [0])   # POI co-located with the base: zero travel
-    res = plan_trip(pois, m, anchors, win, time_limit_s=1, stop_buffer_min=120)
+    res = plan_trip(pois, m, anchors, win, time_limit_s=1, stop_buffer_min=120,
+                    poi_windows=trip_windows(pois, None, 1))
     assert res["feasible"] is True
     assert _arrivals(res) == {"m": 540}   # still pinned to its only feasible arrival
     assert res["dropped"] == [] and res["auto_dropped"] == []
@@ -513,3 +520,83 @@ def test_day_matrices_misaligned_length_raises():
         pass
     else:
         raise AssertionError("expected ValueError for misaligned day_matrices")
+
+
+# --- one clock for the whole trip (HYL-345) ------------------------------------
+
+def test_every_day_reports_minutes_from_its_own_midnight():
+    pois = [make_poi(x, dwell_min=30) for x in ("a", "b", "c")]
+    anchors, win, m = base_line(3, [1, 1, 1])
+    res = plan_trip(pois, m, anchors, win, time_limit_s=1,
+                    locks=[Lock(poi_id=x, type="day", day=d) for d, x in enumerate("abc")])
+    assert [d["stops"][0]["arrival"] for d in res["days"]] == [550, 550, 550]
+    assert [d["stops"][0]["departure"] for d in res["days"]] == [580, 580, 580]
+    assert [d["return_min"] for d in res["days"]] == [590, 590, 590]
+
+
+def test_no_visit_overlaps_a_lunch_closure():
+    # Four 80-minute visits to places that close 12:00-14:00: two fit before, two after.
+    pois = [make_poi(x, dwell_min=80) for x in "abcd"]
+    anchors, win, m = base_line(1, [0, 0, 0, 0])
+    lunch = {p.id: [((540, 720), (840, 1140))] for p in pois}
+    res = plan_trip(pois, m, anchors, win, time_limit_s=1, poi_windows=lunch)
+    arrivals = sorted(_arrivals(res).values())
+    assert len(arrivals) == 4
+    for a in arrivals:
+        assert a + 80 <= 720 or a >= 840
+
+
+def test_a_day_with_its_own_openings_is_used_only_there():
+    # Open 09:00-10:00 on day 1, closed on day 2, 15:00-16:00 on day 3; the visit takes the
+    # full hour. Locked to each day in turn, it lands on that day's opening or not at all.
+    pois = [make_poi("m", dwell_min=60)]
+    anchors, win, m = base_line(3, [0])
+    windows = {"m": [((540, 600),), (), ((900, 960),)]}
+    for day, arrival in ((0, 540), (1, None), (2, 900)):
+        res = plan_trip(pois, m, anchors, win, time_limit_s=1, poi_windows=windows,
+                        locks=[Lock(poi_id="m", type="day", day=day)])
+        assert res["feasible"] is (arrival is not None)
+        if arrival is not None:
+            assert [len(d["stops"]) for d in res["days"]] == [int(d == day) for d in range(3)]
+            assert _arrivals(res) == {"m": arrival}
+
+
+def test_pin_without_a_day_skips_the_day_it_is_closed():
+    pois = [make_poi("m", dwell_min=60)]
+    anchors, win, m = base_line(2, [0])
+    pin = [Lock(poi_id="m", type="pin", time="11:00")]
+    res = plan_trip(pois, m, anchors, win, time_limit_s=1, locks=pin,
+                    poi_windows={"m": [(), ((540, 1020),)]})
+    assert [len(d["stops"]) for d in res["days"]] == [0, 1]
+    assert _arrivals(res) == {"m": 660}
+    # a pin whose visit would run into the lunch closure is refused with the pin's reason
+    res = plan_trip(pois, m, anchors, win, time_limit_s=1, locks=pin,
+                    poi_windows={"m": [((540, 700), (840, 1020))] * 2})
+    assert res["feasible"] is False and "Pinned arrival time" in res["reason"]
+
+
+def test_poi_windows_must_cover_every_poi_and_day():
+    # A forgotten place must not be planned as always open.
+    pois = [make_poi("a"), make_poi("b")]
+    anchors, win, m = base_line(2, [1, 2])
+    with pytest.raises(KeyError):
+        plan_trip(pois, m, anchors, win, time_limit_s=1, poi_windows={"a": [None, None]})
+    with pytest.raises(ValueError):
+        plan_trip(pois, m, anchors, win, time_limit_s=1,
+                  poi_windows={"a": [None, None], "b": [None]})
+
+
+@pytest.mark.parametrize("num_days, stops, travel", [(1, 5, 220), (2, 10, 280)])
+def test_same_hours_trip_keeps_as_many_stops_as_before_one_clock(num_days, stops, travel):
+    # Twelve places, more than fit, half of them open 10:00-16:00 daily. The expected
+    # numbers came from the solver before HYL-345 (commit 7b78a5e) on this same trip.
+    positions = [1, 2, 3, 5, 7, 8, -2, -4, -6, -9, 4, -1]
+    dwells = [90, 60, 120, 45, 90, 60, 120, 75, 60, 90, 60, 45]
+    daily = {"default": {"open": "10:00", "close": "16:00"}}
+    pois = [make_poi(f"p{i}", dwell_min=dwell, importance=0.5 + 0.05 * (i % 5),
+                     hours=daily if i % 2 else None) for i, dwell in enumerate(dwells)]
+    anchors, win, m = base_line(num_days, positions)
+    res = plan_trip(pois, m, anchors, win, time_limit_s=1,
+                    poi_windows=trip_windows(pois, None, num_days))
+    assert len(_arrivals(res)) >= stops
+    assert res["total_travel_min"] <= travel

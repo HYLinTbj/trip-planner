@@ -4,8 +4,9 @@ from datetime import date, timedelta
 
 import pytest
 
-from app.hours import open_intervals, rule_from_weekly_hours, typical_intervals
+from app.hours import open_intervals, rule_from_weekly_hours, trip_windows, typical_intervals
 from app.models import Hours
+from tests.conftest import make_poi
 
 DENVER = (39.7372, -104.9893)
 TROMSO = (69.6492, 18.9553)
@@ -253,3 +254,20 @@ def test_stored_weekly_hours_keep_their_closed_days():
     rule = rule_from_weekly_hours(
         {k: {"open": "10:00", "close": "17:00"} for k in ("tue", "wed", "thu", "fri")})
     assert days(rule, MON, 7) == [()] + [((600, 1020),)] * 4 + [(), ()]
+
+
+# --- trip_windows: every place on every trip day (HYL-345) ----------------------------
+
+def test_trip_windows_follow_each_date():
+    pois = [make_poi("known", lat=DENVER[0], lon=DENVER[1],
+                     hours={"tue": {"open": "10:00", "close": "17:00"}}),
+            make_poi("unknown")]
+    assert trip_windows(pois, [date(2026, 12, 7), date(2026, 12, 8)], 2) == {
+        "known": [(), ((600, 1020),)], "unknown": [None, None]}
+
+
+def test_trip_windows_without_dates_repeat_the_most_common_day():
+    pois = [make_poi("m", lat=DENVER[0], lon=DENVER[1],
+                     hours={"default": {"open": "10:00", "close": "17:00"},
+                            "fri": {"open": "10:00", "close": "20:00"}})]
+    assert trip_windows(pois, None, 2) == {"m": [((600, 1020),)] * 2}

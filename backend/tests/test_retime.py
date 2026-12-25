@@ -5,7 +5,6 @@ so no network is touched. Days are hand-built in the shape main._solve emits.
 """
 
 from app.retime import retime_plan
-from tests.conftest import make_poi
 
 WIN = [(540, 1140)]  # 09:00 - 19:00
 
@@ -45,9 +44,9 @@ def _two_stop_day():
     )
 
 
-def _pois(*ids, **hours_by_id):
-    return {i: make_poi(i, dwell_min=60 if i == "a" else 30,
-                        hours=hours_by_id.get(i)) for i in ids}
+def _windows(*ids, days=1, **openings):
+    """poi_windows for `ids`: unknown hours unless given as id=(intervals of each day)."""
+    return {i: [openings.get(i)] * days for i in ids}
 
 
 def const_minutes(m):
@@ -56,7 +55,7 @@ def const_minutes(m):
 
 def test_slower_legs_cascade_and_push_the_return():
     # Every transit leg actually takes 90 min instead of the planned 60/60/30.
-    res = retime_plan([_two_stop_day()], WIN, _pois("a", "b"),
+    res = retime_plan([_two_stop_day()], WIN, _windows("a", "b"),
                       leg_seconds=const_minutes(90))
     assert res["legs_retimed"] == 3
     d = res["days"][0]
@@ -70,7 +69,7 @@ def test_slower_legs_cascade_and_push_the_return():
 
 
 def test_faster_legs_never_pull_arrivals_earlier():
-    res = retime_plan([_two_stop_day()], WIN, _pois("a", "b"),
+    res = retime_plan([_two_stop_day()], WIN, _windows("a", "b"),
                       leg_seconds=const_minutes(1))
     d = res["days"][0]
     assert [s["delta_min"] for s in d["stops"]] == [0, 0]
@@ -80,7 +79,7 @@ def test_faster_legs_never_pull_arrivals_earlier():
 
 def test_failed_queries_keep_matrix_values_and_yield_none():
     # Best-effort: if nothing can be re-timed there is no retimed view at all.
-    res = retime_plan([_two_stop_day()], WIN, _pois("a", "b"),
+    res = retime_plan([_two_stop_day()], WIN, _windows("a", "b"),
                       leg_seconds=lambda a, b, depart: None)
     assert res is None
 
@@ -97,7 +96,7 @@ def test_mixed_requeries_only_transit_legs_but_shifts_foot_ones():
         calls.append((a, b, depart))
         return 120 * 60.0
 
-    res = retime_plan([day], WIN, _pois("a", "b"), leg_seconds=leg_seconds)
+    res = retime_plan([day], WIN, _windows("a", "b"), leg_seconds=leg_seconds)
     assert len(calls) == 1                    # only base->a is transit
     d = res["days"][0]
     assert d["stops"][0]["delta_min"] == 60   # 09:00 + 120min = 11:00 vs planned 10:00
@@ -110,27 +109,27 @@ def test_mixed_requeries_only_transit_legs_but_shifts_foot_ones():
 def test_all_foot_mixed_returns_none():
     day = _day([_stop("a", 600, 60, 60, mode_in="foot")],
                travel_min=120, return_hhmm="11:00", return_mode="foot")
-    assert retime_plan([day], WIN, _pois("a"), leg_seconds=const_minutes(99)) is None
+    assert retime_plan([day], WIN, _windows("a"), leg_seconds=const_minutes(99)) is None
 
 
 def test_closes_violation_flagged():
     # b closes at 12:30 (dwell 30 -> latest arrival 12:00); pushed to 13:00 -> "closes".
-    pois = _pois("a", "b", b={"default": {"open": "09:00", "close": "12:30"}})
-    res = retime_plan([_two_stop_day()], WIN, pois, leg_seconds=const_minutes(90))
+    windows = _windows("a", "b", b=((540, 750),))
+    res = retime_plan([_two_stop_day()], WIN, windows, leg_seconds=const_minutes(90))
     d = res["days"][0]
     assert d["stops"][1]["violation"] == "closes"
     assert d["violation"] is True and res["violations"] >= 1
 
 
 def test_pin_violation_flagged():
-    res = retime_plan([_two_stop_day()], WIN, _pois("a", "b"), pins={"a": 600},
+    res = retime_plan([_two_stop_day()], WIN, _windows("a", "b"), pins={"a": 600},
                       leg_seconds=const_minutes(90))
     assert res["days"][0]["stops"][0]["violation"] == "pin"
 
 
 def test_return_past_day_end_flags_the_day():
     win = [(540, 840)]                        # day ends 14:00; retimed return is 15:00
-    res = retime_plan([_two_stop_day()], win, _pois("a", "b"),
+    res = retime_plan([_two_stop_day()], win, _windows("a", "b"),
                       leg_seconds=const_minutes(90))
     assert res["days"][0]["violation"] is True
     assert res["violations"] >= 1
@@ -147,7 +146,7 @@ def test_leg_zero_leaves_at_planned_leave_excluding_buffer():
         seen.append(depart)
         return 70 * 60.0
 
-    res = retime_plan([day], WIN, _pois("a"), leg_seconds=leg_seconds)
+    res = retime_plan([day], WIN, _windows("a"), leg_seconds=leg_seconds)
     assert seen[0] == 530                     # 08:50, not 09:00
     assert res["days"][0]["stops"][0]["delta_min"] == 0
 
@@ -159,7 +158,7 @@ def test_stop_buffer_delays_the_next_leave():
         seen.append(depart)
         return 60 * 60.0
 
-    retime_plan([_two_stop_day()], WIN, _pois("a", "b"), stop_buffer_min=15,
+    retime_plan([_two_stop_day()], WIN, _windows("a", "b"), stop_buffer_min=15,
                 leg_seconds=leg_seconds)
     # b's leave = a's retimed departure 11:00 + 15min pad = 11:15 (675)
     assert seen[1] == 675
@@ -185,7 +184,7 @@ def test_day_modes_gate_skips_non_transit_days():
         calls.append(depart)
         return 90 * 60.0
 
-    res = retime_plan(days, WIN * 2, _pois("a", "b"), leg_seconds=leg_seconds,
+    res = retime_plan(days, WIN * 2, _windows("a", "b", days=2), leg_seconds=leg_seconds,
                       day_modes=["car", "transit"])
     assert len(calls) == 3                                  # only day 1's three legs
     d0, d1 = res["days"]
@@ -195,17 +194,17 @@ def test_day_modes_gate_skips_non_transit_days():
 
 
 def test_day_modes_all_non_transit_returns_none():
-    assert retime_plan([_two_stop_day()], WIN, _pois("a", "b"),
+    assert retime_plan([_two_stop_day()], WIN, _windows("a", "b"),
                        leg_seconds=const_minutes(99), day_modes=["car"]) is None
 
 
 def test_return_travel_min_retimed_emitted():
-    res = retime_plan([_two_stop_day()], WIN, _pois("a", "b"),
+    res = retime_plan([_two_stop_day()], WIN, _windows("a", "b"),
                       leg_seconds=const_minutes(90))
     assert res["days"][0]["return_travel_min_retimed"] == 90
     # an empty day carries no return leg figure
     empty = _day([], travel_min=30, return_hhmm="09:30")
-    res2 = retime_plan([empty, _two_stop_day()], WIN * 2, _pois("a", "b"),
+    res2 = retime_plan([empty, _two_stop_day()], WIN * 2, _windows("a", "b", days=2),
                        leg_seconds=const_minutes(90))
     assert "return_travel_min_retimed" not in res2["days"][0]
     assert res2["days"][1]["return_travel_min_retimed"] == 90
@@ -315,21 +314,47 @@ def test_apply_maps_city_qualified_ids():
 def test_hourless_poi_past_day_end_labeled_day_end():
     # No opening hours -> the binding bound is the day's end, not a closing time.
     win = [(540, 780)]                    # day ends 13:00 -> b (dwell 30) must arrive by 12:30;
-    res = retime_plan([_two_stop_day()], win, _pois("a", "b"),   # retimed arrival is 13:00
+    res = retime_plan([_two_stop_day()], win, _windows("a", "b"),   # retimed arrival is 13:00
                       leg_seconds=const_minutes(90))
     assert res["days"][0]["stops"][1]["violation"] == "day_end"
 
 
 def test_hours_open_past_day_end_labeled_day_end():
     # POI open until 18:00 but the day ends 13:00 -> the day end binds, not the hours.
-    pois = _pois("a", "b", b={"default": {"open": "09:00", "close": "18:00"}})
-    res = retime_plan([_two_stop_day()], [(540, 780)], pois,
+    windows = _windows("a", "b", b=((540, 1080),))
+    res = retime_plan([_two_stop_day()], [(540, 780)], windows,
                       leg_seconds=const_minutes(90))
     assert res["days"][0]["stops"][1]["violation"] == "day_end"
 
 
 def test_hours_binding_still_labeled_closes():
     # b closes 12:30 with the day running to 19:00 -> the hours bind -> "closes".
-    pois = _pois("a", "b", b={"default": {"open": "09:00", "close": "12:30"}})
-    res = retime_plan([_two_stop_day()], WIN, pois, leg_seconds=const_minutes(90))
+    windows = _windows("a", "b", b=((540, 750),))
+    res = retime_plan([_two_stop_day()], WIN, windows, leg_seconds=const_minutes(90))
     assert res["days"][0]["stops"][1]["violation"] == "closes"
+
+
+def test_stop_pushed_into_a_lunch_closure_waits_for_the_reopening():
+    # b opens 09:00-12:45 and 14:00-18:00. Retimed to 13:00 it can't be visited until 14:00,
+    # and everything after it counts from there.
+    windows = _windows("a", "b", b=((540, 765), (840, 1080)))
+    res = retime_plan([_two_stop_day()], WIN, windows, leg_seconds=const_minutes(90))
+    b = res["days"][0]["stops"][1]
+    assert b["arrival_retimed_hhmm"] == "14:00" and b["delta_min"] == 120
+    assert b["violation"] is None and res["violations"] == 0
+    assert res["days"][0]["return_retimed_hhmm"] == "16:00"    # 14:00 + 30 visit + 90 leg
+
+
+def test_stop_past_its_last_opening_is_a_closes_violation():
+    windows = _windows("a", "b", b=((540, 660), (690, 765)))
+    res = retime_plan([_two_stop_day()], WIN, windows, leg_seconds=const_minutes(90))
+    b = res["days"][0]["stops"][1]
+    assert b["arrival_retimed_hhmm"] == "13:00" and b["violation"] == "closes"
+
+
+def test_each_day_is_held_to_its_own_openings():
+    # The same place and drift on two days: b closes 12:30 on the second day only.
+    windows = {"a": [None, None], "b": [((540, 1080),), ((540, 750),)]}
+    res = retime_plan([_two_stop_day(), _two_stop_day()], WIN * 2, windows,
+                      leg_seconds=const_minutes(90))
+    assert [d["stops"][1]["violation"] for d in res["days"]] == [None, "closes"]

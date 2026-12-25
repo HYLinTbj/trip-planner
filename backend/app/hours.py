@@ -29,7 +29,7 @@ from functools import lru_cache
 from opening_hours import InvalidCoordinatesError, OpeningHours, ParserError, State
 from pydantic import ValidationError
 
-from .models import Hours
+from .models import POI, Hours
 
 DAY = 1440                      # minutes
 TYPICAL_DAYS = 364              # 52 whole weeks, so every weekday counts equally
@@ -101,6 +101,34 @@ def typical_intervals(rule: str | None, lat: float, lon: float, start: date) -> 
     middles = [(-len(same), by_time(sorted(same, key=by_time)[len(same) // 2]))
                for same in kinds.values()]
     return min(middles)[1][1]
+
+
+def trip_windows(pois: Sequence[POI], dates: Sequence[date] | None,
+                 num_days: int) -> dict[str, list[DayIntervals]]:
+    """Every place's open intervals on each trip day, by place id: what the solver and
+    re-timing plan on. `dates` is the trip's calendar dates; None = a trip with no start
+    date, where each place uses its most common day."""
+    windows = {}
+    for p in pois:
+        rule = rule_from_weekly_hours(p.hours)
+        if rule is None:
+            windows[p.id] = [None] * num_days
+        elif dates is None:
+            # From January 1, so the answer holds all year and stays cached.
+            year = date(date.today().year, 1, 1)
+            windows[p.id] = [typical_intervals(rule, p.lat, p.lon, year)] * num_days
+        else:
+            windows[p.id] = open_intervals(rule, dates, p.lat, p.lon)
+    return windows
+
+
+def visit_starts(day: DayIntervals, day_start: int, day_end: int, dwell_min: int) -> list[Interval]:
+    """When a visit of `dwell_min` can start on one trip day: inclusive (first, last)
+    minutes, in time order, one pair per opening that holds the whole visit within the
+    trip's own hours that day. Unknown hours count as open."""
+    openings = ((day_start, day_end),) if day is None else day
+    starts = ((max(open_, day_start), min(close, day_end) - dwell_min) for open_, close in openings)
+    return [(first, last) for first, last in starts if first <= last]
 
 
 def rule_from_weekly_hours(hours: Mapping[str, Hours | dict] | None) -> str | None:

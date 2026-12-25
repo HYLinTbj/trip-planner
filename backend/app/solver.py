@@ -16,15 +16,18 @@ re-solve around them:
   - day     : the POI must be visited on a specific day
   - pin     : the POI must be visited on a specific day at a fixed arrival time
 
-HYL-97 lifts the old MVP simplification (hours constant across days): a dated trip
-passes `day_hour_keys` — one weekday key ("mon".."sun") per day — and each POI's hours
-resolve per day: `hours[key]`, else `hours["default"]`, else *closed that day* when the
-POI is curated per-weekday (that's how "closed Mondays" is expressed: omit the key).
-An undated solve passes None and keeps the old default-entry behavior exactly.
+The whole trip runs on one clock (HYL-345): day d covers minutes d*1440 onward, so day 2
+starts at minute 1,440 and day 3 at 2,880. A POI's allowed arrival times are then a set of
+intervals on that one line: each opening on each date, shortened by the length of the
+visit. Closed days, weekday hours, late nights, lunch closures, holidays, day locks and
+pins are all just gaps in that set. A route's clock never leaves its own day, so the day a
+stop lands on follows from its arrival time. The result converts back: every minute it
+reports counts from midnight of its own day.
 """
 
 from ortools.constraint_solver import pywrapcp, routing_enums_pb2
 
+from .hours import DAY, DayIntervals, visit_starts
 from .models import POI, Lock
 
 IMPORTANCE_SCALE = 100_000  # makes dropping a last resort vs. saving travel minutes
@@ -37,41 +40,6 @@ def hhmm_to_min(s: str) -> int:
 
 def min_to_hhmm(m: int) -> str:
     return f"{m // 60:02d}:{m % 60:02d}"
-
-
-WEEKDAY_KEYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
-
-
-def _resolve_hours(hours: dict, key: str | None):
-    """The Hours entry governing one day (HYL-97). With a weekday `key`: that key, else
-    the "default" fallback, else None (= closed that day) when the dict is curated
-    per-weekday — an omitted weekday means "closed", not "open as usual". Without a key
-    (undated solve), the historical default-then-first behavior is unchanged."""
-    if key is not None:
-        if key in hours:
-            return hours[key]
-        if "default" in hours:
-            return hours["default"]
-        if any(k in hours for k in WEEKDAY_KEYS):
-            return None                       # per-weekday curated, this day omitted
-        return next(iter(hours.values()))     # legacy odd key set
-    return hours.get("default") or next(iter(hours.values()))
-
-
-def _window(poi: POI, day_start: int, day_end: int, key: str | None = None) -> tuple[int, int]:
-    """Arrival-time window [low, high] so the visit fits within both the POI's
-    opening hours (resolved for the day's weekday `key`, HYL-97) and the given day
-    bounds. high < low means it can't fit at all (including "closed that day")."""
-    if poi.hours:
-        h = _resolve_hours(poi.hours, key)
-        if h is None:                         # closed on this weekday
-            return day_start + 1, day_start
-        open_m, close_m = hhmm_to_min(h.open), hhmm_to_min(h.close)
-    else:
-        open_m, close_m = day_start, day_end
-    low = max(open_m, day_start)
-    high = min(close_m, day_end) - poi.dwell_min
-    return low, high
 
 
 def _infeasible(reason: str, auto_dropped: list[str]) -> dict:
@@ -94,7 +62,7 @@ def plan_trip(
     raw_matrix_min: list[list[int]] | None = None,
     mode_matrix: list[list[str]] | None = None,
     day_matrices: list[dict] | None = None,
-    day_hour_keys: list[str] | None = None,
+    poi_windows: dict[str, list[DayIntervals]] | None = None,
 ) -> dict:
     """Solve an itinerary over per-day (start, end) anchors with per-day time windows.
 
@@ -113,14 +81,13 @@ def plan_trip(
       happen to share coordinates. A single-base trip = every anchor at the base.
     day_windows: one (open_min, close_min) pair per day, aligned 1:1 with day_anchors
       (minutes from midnight). Days may differ (HYL-69); a uniform trip just repeats one
-      window. The Time dimension's horizon spans min(open)..max(close), and each day's
-      own open/close is enforced on that day's start/end cumul — so a POI placed on a
-      short day still can't overrun it.
-    day_hour_keys (HYL-97): one weekday key ("mon".."sun") per day for a dated trip, so
-      each POI's hours resolve per day (see _resolve_hours). None = undated: every day
-      uses the "default" entry, exactly the pre-HYL-97 behavior. When set, per-day
-      arrival windows are enforced with conditional (big-M) bounds tied to the day a
-      POI lands on — a POI closed on one day is simply forbidden from that day.
+      window. Each day's own open/close is enforced on that day's start/end cumul — so a
+      POI placed on a short day still can't overrun it.
+    poi_windows: each POI's open intervals per day (poi id -> one entry per day, from
+      hours.trip_windows): minutes from that day's midnight, () = closed that day, None =
+      hours unknown, planned as open all day. When given, every POI must be in it, so a
+      forgotten place fails loudly instead of being planned as always open. None = no
+      POI's hours are known.
     mode_matrix: HYL-74 mixed profile — a matrix parallel to matrix_min naming the
       travel mode ("foot" | "transit") of each arc. When given, every stop gains a
       `mode_in` and every day a `return_mode`; when None the response shape is
@@ -140,12 +107,10 @@ def plan_trip(
     if day_matrices is not None and len(day_matrices) != num_days:
         raise ValueError("day_matrices must align 1:1 with day_anchors")
 
-    def key_for(d: int) -> str | None:
-        return day_hour_keys[d] if day_hour_keys else None
+    if poi_windows is not None and any(len(poi_windows[p.id]) != num_days for p in pois):
+        raise ValueError("poi_windows needs one entry per day for every POI")
 
     n_anchor = 1 + max(max(s, e) for s, e in day_anchors)   # anchors occupy 0..n_anchor-1
-    min_start = min(ds for ds, _ in day_windows)
-    max_end = max(de for _, de in day_windows)
 
     excluded = {lk.poi_id for lk in locks if lk.type == "exclude"}
     day_of = {lk.poi_id: lk.day for lk in locks if lk.type in ("day", "pin") and lk.day is not None}
@@ -160,22 +125,27 @@ def plan_trip(
             return [d]
         return range(num_days)
 
-    def fits_any(poi: POI) -> bool:
-        """True if the POI's hours fit within at least one of its candidate days' windows."""
-        for d in candidate_days(poi.id):
-            low, high = _window(poi, *day_windows[d], key=key_for(d))
-            if high >= low:
-                return True
-        return False
+    def arrivals(poi: POI) -> list[tuple[int, int]]:
+        """The trip minutes the POI may be arrived at, as inclusive (first, last) spans in
+        time order: every opening long enough for the visit, on every day it's allowed on."""
+        return [(d * DAY + first, d * DAY + last)
+                for d in candidate_days(poi.id)
+                for first, last in visit_starts(
+                    poi_windows[poi.id][d] if poi_windows is not None else None,
+                    *day_windows[d], poi.dwell_min)]
 
     # A POI is schedulable if it fits at least one day it's allowed on; a day-locked POI
     # that can't fit *its* day is reported (auto_dropped) and, if mandatory, fails below.
     active, auto_dropped = [], []
+    allowed: dict[str, list[tuple[int, int]]] = {}
     for p in pois:
         if p.id in excluded:
             continue
-        (active if fits_any(p) else auto_dropped).append(p)
-    auto_dropped = [p.id for p in auto_dropped]
+        allowed[p.id] = arrivals(p)
+        if allowed[p.id]:
+            active.append(p)
+        else:
+            auto_dropped.append(p.id)
     active_ids = {p.id for p in active}
 
     missing = [pid for pid in mandatory if pid not in active_ids]
@@ -186,28 +156,16 @@ def plan_trip(
             auto_dropped,
         )
 
-    # A pinned arrival time must land inside the POI's window *on its pinned day*, else
-    # SetRange would throw on an out-of-domain value. Fail gracefully instead.
-    active_by_id = {p.id: p for p in active}
+    # A pin (a reservation) leaves only its own minute, on each allowed day where the whole
+    # visit fits then. None left -> fail gracefully with a pin-specific reason (HYL-85). A
+    # POI that is both pinned and excluded has no pin to enforce: exclude wins.
     bad_pins = []
     for pid, t in pin_of.items():
-        # A POI that's both pinned and excluded is in pin_of (which doesn't subtract excluded)
-        # but absent from active_by_id — exclude wins, so there's no pin to enforce. Skip it
-        # rather than KeyError-ing, keeping the graceful contract for contradictory locks.
-        poi = active_by_id.get(pid)
-        if poi is None:
+        if pid not in active_ids:
             continue
-        # The pin must land inside the POI's window on at least one day it's allowed on.
-        # Checking each candidate day (rather than the union (min_start, max_end), which can
-        # span a gap between two days' windows) means a day-less pin that falls in such a gap
-        # surfaces this pin-specific reason instead of the generic "couldn't fit" one (HYL-85).
-        fits = False
-        for d in candidate_days(pid):
-            low, high = _window(poi, *day_windows[d], key=key_for(d))
-            if low <= t <= high:
-                fits = True
-                break
-        if not fits:
+        allowed[pid] = [(d * DAY + t, d * DAY + t) for d in candidate_days(pid)
+                        if any(first <= d * DAY + t <= last for first, last in allowed[pid])]
+        if not allowed[pid]:
             bad_pins.append(pid)
     if bad_pins:
         return _infeasible(
@@ -247,25 +205,10 @@ def plan_trip(
     day_views = [views[entry_key(dm)] for dm in per_day]
     n = len(active)
 
-    # POI cumul domain. Undated: the union window across the whole horizon (each day's
-    # tighter close is enforced by that day's end cumul below, so it can stay loose).
-    # Dated (HYL-97): the union of the per-day windows across the POI's candidate days —
-    # every fitting day contributes its own resolved hours; the per-day tightening
-    # happens with conditional bounds in the POI loop below.
-    def union_window(p: POI) -> tuple[int, int]:
-        if not day_hour_keys:
-            return _window(p, min_start, max_end)
-        fit = [_window(p, *day_windows[d], key=key_for(d)) for d in candidate_days(p.id)]
-        fit = [(lo, hi) for lo, hi in fit if hi >= lo]     # nonempty: p passed fits_any
-        return min(lo for lo, _ in fit), max(hi for _, hi in fit)
-
-    windows = {id(p): union_window(p) for p in active}
-
     starts = [s for s, _ in day_anchors]
     ends = [e for _, e in day_anchors]
     manager = pywrapcp.RoutingIndexManager(n_anchor + n, num_days, starts, ends)
     routing = pywrapcp.RoutingModel(manager)
-    solver = routing.solver()
 
     def dwell(node):
         return 0 if node < n_anchor else active[node - n_anchor].dwell_min
@@ -296,9 +239,9 @@ def plan_trip(
         travel_idx, time_idx = cb_of[entry_key(dm)]
         routing.SetArcCostEvaluatorOfVehicle(travel_idx, v)   # objective: minimize travel
         time_idxs.append(time_idx)
-    # Horizon spans the widest day; each day's own open/close is set on its start/end
-    # cumul below (the single dimension capacity can't express per-day closes).
-    routing.AddDimensionWithVehicleTransits(time_idxs, max_end - min_start, max_end, False, "Time")
+    # The clock covers the whole trip; each day's own open/close is set on its start/end
+    # cumul below. Waiting (slack) can never exceed a day.
+    routing.AddDimensionWithVehicleTransits(time_idxs, DAY, num_days * DAY, False, "Time")
     time_dim = routing.GetDimensionOrDie("Time")
 
     if balance and num_days > 1:
@@ -317,39 +260,23 @@ def plan_trip(
         ds_v, de_v = day_windows[v]
         # This day opens at ds_v and must be wrapped up by de_v — enforced on both its
         # start and end cumul (the end bound is what closes a short day).
-        time_dim.CumulVar(routing.Start(v)).SetRange(ds_v, de_v)
-        time_dim.CumulVar(routing.End(v)).SetRange(ds_v, de_v)
+        time_dim.CumulVar(routing.Start(v)).SetRange(v * DAY + ds_v, v * DAY + de_v)
+        time_dim.CumulVar(routing.End(v)).SetRange(v * DAY + ds_v, v * DAY + de_v)
 
     for k, poi in enumerate(active):
         node = n_anchor + k
         index = manager.NodeToIndex(node)
-        low, high = windows[id(poi)]
-        time_dim.CumulVar(index).SetRange(low, high)
+        # The full range of allowed arrivals with the gaps cut out. Day locks and pins are
+        # already in it.
+        spans = allowed[poi.id]
+        arrival = time_dim.CumulVar(index)
+        arrival.SetRange(spans[0][0], spans[-1][1])
+        for (_, last), (first, _) in zip(spans, spans[1:]):
+            if first > last + 1:
+                arrival.RemoveInterval(last + 1, first - 1)
 
         if poi.id not in mandatory:  # locked-in POIs must be visited → no disjunction
             routing.AddDisjunction([index], int(poi.importance * IMPORTANCE_SCALE))
-        if poi.id in pin_of:         # fixed arrival time (a reservation)
-            time_dim.CumulVar(index).SetRange(pin_of[poi.id], pin_of[poi.id])
-        day = day_of.get(poi.id)     # pin to a specific day
-        if day is not None and 0 <= day < num_days:
-            solver.Add(routing.VehicleVar(index) == day)
-
-        if day_hour_keys:
-            # HYL-97: tie the arrival window to the day the POI actually lands on. A day
-            # it can't fit (closed that weekday / too-short window) is forbidden outright;
-            # a day whose window is tighter than the union gets conditional big-M bounds
-            # (relaxed when the POI is on another day or dropped: VehicleVar != d then,
-            # including the drop case where VehicleVar is -1). Emitted only where the
-            # per-day window differs from the union, so a uniform POI adds nothing.
-            cumul = time_dim.CumulVar(index)
-            vv = routing.VehicleVar(index)
-            for d in candidate_days(poi.id):
-                lo_d, hi_d = _window(poi, *day_windows[d], key=key_for(d))
-                if hi_d < lo_d:
-                    solver.Add(vv != d)
-                elif (lo_d, hi_d) != (low, high):
-                    solver.Add(cumul >= lo_d - max_end * (vv != d))
-                    solver.Add(cumul <= hi_d + max_end * (vv != d))
 
     params = pywrapcp.DefaultRoutingSearchParameters()
     params.first_solution_strategy = routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC
@@ -379,7 +306,7 @@ def plan_trip(
             if node >= n_anchor:               # a POI (anchor depots are skipped)
                 poi = active[node - n_anchor]
                 visited.add(node)
-                arr = sol.Value(time_dim.CumulVar(idx))
+                arr = sol.Value(time_dim.CumulVar(idx)) - v * DAY   # its own day's clock
                 leg = M_raw[prev_node][node]
                 buf = M[prev_node][node] - leg
                 day_travel += leg
@@ -401,7 +328,7 @@ def plan_trip(
         total_buffer += day_buffer
         day_out = {
             "stops": stops,
-            "return_min": sol.Value(time_dim.CumulVar(routing.End(v))),
+            "return_min": sol.Value(time_dim.CumulVar(routing.End(v))) - v * DAY,
             "travel_min": day_travel,
             "buffer_min": day_buffer,
         }
