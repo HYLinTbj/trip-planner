@@ -12,6 +12,7 @@ Tiny hand-built matrices solve instantly, so every plan uses time_limit_s=1. Day
 
 import pytest
 
+from app import solver as solver_module
 from app.hours import trip_windows, visit_starts
 from app.matrix import inflate_travel
 from app.models import Lock
@@ -600,3 +601,45 @@ def test_same_hours_trip_keeps_as_many_stops_as_before_one_clock(num_days, stops
                     poi_windows=trip_windows(pois, None, num_days))
     assert len(_arrivals(res)) >= stops
     assert res["total_travel_min"] <= travel
+
+
+def _thirty_places():
+    """Thirty places around one base for 3 days, every other one open 10:00-17:00."""
+    spots = [((7 * i) % 13 - 6, (5 * i) % 11 - 5) for i in range(30)]
+    nodes = [(0, 0)] * 6 + spots
+    m = [[4 * (abs(a - c) + abs(b - d)) for c, d in nodes] for a, b in nodes]
+    pois = [make_poi(f"p{i}", dwell_min=45 + 15 * (i % 4), importance=0.5 + 0.1 * (i % 4))
+            for i in range(30)]
+    openings = {p.id: [((600, 1020),) if i % 2 else None] * 3 for i, p in enumerate(pois)}
+    return pois, m, [(0, 1), (2, 3), (4, 5)], openings
+
+
+def test_many_places_still_get_a_full_plan():
+    # A route may not wait past midnight into the next day's openings: with this many places
+    # the search then never finishes one. The solver before HYL-345 plans 21 stops here.
+    pois, m, anchors, openings = _thirty_places()
+    res = plan_trip(pois, m, anchors, uniform_windows(3), time_limit_s=2, balance=5,
+                    poi_windows=openings)
+    assert res["feasible"] is True
+    assert len(_arrivals(res)) >= 21
+
+
+def test_a_search_that_finds_nothing_is_not_an_empty_plan(monkeypatch):
+    # Take the per-day cap away to make the search run out of time. OR-Tools then offers
+    # "drop everything", which a re-optimize would save over the trip.
+    model = solver_module.pywrapcp.RoutingModel
+    monkeypatch.setattr(model, "AddDimensionWithVehicleTransitAndCapacity",
+                        lambda self, transits, slack, caps, fixed, name:
+                        self.AddDimensionWithVehicleTransits(transits, slack, max(caps), fixed, name))
+    pois, m, anchors, openings = _thirty_places()
+    res = plan_trip(pois, m, anchors, uniform_windows(3), time_limit_s=1, balance=5,
+                    poi_windows=openings)
+    assert res["feasible"] is False and "Ran out of time" in res["reason"]
+    assert res["days"] == []
+
+
+def test_places_out_of_reach_leave_free_days_not_a_failure():
+    pois = [make_poi("a"), make_poi("b")]
+    anchors, win, m = base_line(2, [1000, 2000])
+    res = plan_trip(pois, m, anchors, win, time_limit_s=1)
+    assert res["feasible"] is True and res["dropped"] == ["a", "b"]

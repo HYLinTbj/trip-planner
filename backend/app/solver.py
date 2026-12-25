@@ -239,9 +239,11 @@ def plan_trip(
         travel_idx, time_idx = cb_of[entry_key(dm)]
         routing.SetArcCostEvaluatorOfVehicle(travel_idx, v)   # objective: minimize travel
         time_idxs.append(time_idx)
-    # The clock covers the whole trip; each day's own open/close is set on its start/end
-    # cumul below. Waiting (slack) can never exceed a day.
-    routing.AddDimensionWithVehicleTransits(time_idxs, DAY, num_days * DAY, False, "Time")
+    # Each day's clock is capped at that day's own end. The end cumul below says the same,
+    # but only once a route is finished: without the cap, a half-built route waits past
+    # midnight into the next day's openings, and with 25+ POIs the search never recovers.
+    routing.AddDimensionWithVehicleTransitAndCapacity(
+        time_idxs, DAY, [v * DAY + de for v, (_, de) in enumerate(day_windows)], False, "Time")
     time_dim = routing.GetDimensionOrDie("Time")
 
     if balance and num_days > 1:
@@ -287,6 +289,13 @@ def plan_trip(
     if sol is None:
         return _infeasible(
             "Couldn't fit all locked stops within the day limits — relax a lock or add a day.",
+            auto_dropped,
+        )
+    if active and routing.solver().Solutions() == 0:
+        # Out of time before the first plan. OR-Tools then hands back "drop everything",
+        # which must not pass for a plan: a re-optimize would save it over the trip.
+        return _infeasible(
+            "Ran out of time before finding a plan — allow more time or use fewer places.",
             auto_dropped,
         )
 
