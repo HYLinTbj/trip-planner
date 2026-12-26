@@ -31,22 +31,24 @@ class Problem:
 class Travel:
     """What it takes to work out a leg. `engine` has one entry per day: the engine's minutes
     by travel mode. A day on the walk + transit mix has two modes, and each of its legs names
-    its own. Nodes index those matrices."""
-    engine: Sequence[Mapping[str, Matrix]]
+    its own. A mode's minutes are None when they aren't known. Nodes index those matrices."""
+    engine: Sequence[Mapping[str, Matrix | None]]
     node_of: Mapping[str, int]                  # place id -> node
     day_anchors: Sequence[tuple[int, int]]      # each day's (start, end) nodes
     buffer_pct: int = 0
     buffer_min: int = 0
 
     def minutes(self, day: int, a: int | None, b: int | None, mode: str | None) -> int | None:
-        """The leg's minutes with the travel buffer, or None when an end isn't known."""
+        """The leg's minutes with the travel buffer, or None when an end or the
+        minutes aren't known."""
         if a is None or b is None:
             return None
         by_mode = self.engine[day]
-        if mode in by_mode:
-            raw = by_mode[mode][a][b]
-        else:                   # one mode all day, or a leg that doesn't say: the fastest
-            raw = min(m[a][b] for m in by_mode.values())
+        # A leg that doesn't say (one mode all day, say) gets the fastest it could be.
+        matrices = [by_mode[mode]] if mode in by_mode else list(by_mode.values())
+        if any(m is None for m in matrices):
+            return None
+        raw = min(m[a][b] for m in matrices)
         if raw == 0:            # the same spot: nothing to pad
             return 0
         return -(-raw * (100 + self.buffer_pct) // 100) + self.buffer_min
@@ -67,16 +69,18 @@ def check_plan(
 
     days: per day {"stops": [...], "return_min": minute back at the day's end, or None}. A
       stop has poi_id, name, arrival and departure (minutes from its day's midnight), and
-      mode_in where legs of the day differ in mode. The day may have return_mode.
+      mode_in where legs of the day differ in mode. The day may have return_mode, and
+      replanned when it was replanned mid-day.
     openings: place id -> its open intervals on each day. () = closed, None = hours unknown,
       which is no reason to reject. A place that isn't in it counts as unknown.
     travel: None = travel times aren't known; visits still may not overlap.
     dwell: place id -> how long its visit should take. None = take the plan's word.
     locks: the user's locks the plan has to honor.
     fresh: True for a plan straight from the solver. False for one that comes back to be
-      saved, which may have been replanned mid-day: the traveler then set off from wherever
-      they were, not from the day's start or the last stop, so those legs aren't checked. A
-      stop already done or skipped is history and isn't checked either.
+      saved. Its days may have started from wherever the traveler was, so the first leg isn't
+      checked. A stop already done or skipped is history and isn't checked at all. On a
+      replanned day the finished stops keep their planned times and the rest starts from the
+      traveler's position, so its stops aren't checked against each other.
     """
     problems: list[Problem] = []
     placed: dict[str, tuple[int, int]] = {}         # place id -> (day, arrival)
@@ -96,6 +100,8 @@ def check_plan(
         free_at = day_start if fresh else None
 
         for s in stops:
+            if not fresh and day.get("replanned"):
+                here = free_at = None
             pid, name, arrival, departure = s["poi_id"], s["name"], s["arrival"], s["departure"]
 
             def report(text: str) -> None:
@@ -131,6 +137,8 @@ def check_plan(
 
         if not fresh and not stops:
             continue
+        if not fresh and day.get("replanned"):
+            here = free_at = None
         back = day.get("return_min")
         leg = travel.minutes(d, here, end_node, day.get("return_mode")) if travel else None
         if leg is not None and leg >= DAY:

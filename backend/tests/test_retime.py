@@ -358,3 +358,14 @@ def test_each_day_is_held_to_its_own_openings():
     res = retime_plan([_two_stop_day(), _two_stop_day()], WIN * 2, windows,
                       leg_seconds=const_minutes(90))
     assert [d["stops"][1]["violation"] for d in res["days"]] == [None, "closes"]
+
+
+def test_a_closes_warning_names_the_opening_the_visit_overruns():
+    # b, 75 minutes, is open 11:00-14:00 and 18:00-22:00 and the day ends 19:00.
+    day = _day([_stop("a", 600, 60, 60, lat=1.0), _stop("b", 720, 75, 60, lat=2.0)],
+               travel_min=150, return_hhmm="13:45")
+    split = _windows("a", "b", b=((660, 840), (1080, 1320)))
+    for late, arrival, closes in ((90, "13:00", "14:00"), (180, "16:00", "14:00")):
+        b = retime_plan([day], WIN, split, leg_seconds=const_minutes(late))["days"][0]["stops"][1]
+        assert (b["arrival_retimed_hhmm"], b["violation"], b["closes_hhmm"]) == (
+            arrival, "closes", closes)

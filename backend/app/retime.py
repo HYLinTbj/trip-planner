@@ -123,8 +123,9 @@ def retime_plan(
                 "arrival_retimed_hhmm": min_to_hhmm(arr),
                 "delta_min": arr - s["arrival"],
                 "violation": violation,
-                # When the place closes that day, for the stop's warning (HYL-341).
-                **({"closes_hhmm": min_to_hhmm(opening[-1][1] % DAY)}
+                # The end of the opening the visit overruns, for its warning (HYL-341).
+                **({"closes_hhmm": min_to_hhmm(
+                        ([c for o, c in opening if o <= arr] or [opening[0][1]])[-1] % DAY)}
                    if violation == "closes" and opening else {}),
             })
             prev_dep = arr + s["dwell"]

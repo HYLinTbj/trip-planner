@@ -581,18 +581,33 @@ def _plan_times(days: list[dict]) -> list[dict]:
                         "mode_in": s.get("mode_in"), "status": s.get("status")}
                        for s in d.get("stops", [])],
              "return_min": hhmm_to_min(d["return_hhmm"]) if d.get("return_hhmm") else None,
-             "return_mode": d.get("return_mode")}
+             "return_mode": d.get("return_mode"), "replanned": d.get("replanned")}
             for d in days]
 
 
+def _marks_that_hold(result: dict, same_trip: bool, dates: list[date] | None) -> dict:
+    """The sent plan with done/skipped marks only on days of the same trip that still have
+    the date they were marked on. A copy, or a day moved to another date, is a plan again."""
+    def day_out(i: int, d: dict) -> dict:
+        now = dates[i].isoformat() if dates and i < len(dates) else None
+        if same_trip and d.get("date") == now:
+            return d
+        return {**d, "stops": [{**s, "status": "planned"} for s in d.get("stops", [])]}
+
+    return {**result, "days": [day_out(i, d) for i, d in enumerate(result.get("days", []))]}
+
+
 def _check_sent_plan(result: dict, city: str, db: Session, pois, anchors, day_windows, profile,
-                     locks, buffers, day_modes, dates) -> None:
-    """Check a plan the client sent to be saved, before anything is stored. 422 when it
-    doesn't hold up against the trip it is saved with: its dates, hours, pins and buffers.
+                     locks, buffers, day_modes, dates, same_trip: bool) -> dict:
+    """Check a plan the client sent to be saved, before anything is stored, and return it as
+    it should be stored. 422 when it doesn't hold up against the trip it is saved with: its
+    dates, hours, pins and buffers. `same_trip` = it replaces the trip it came from.
 
     No engine is asked: legs are checked when the matrix cache has this trip's travel times,
     which it does after a solve of the same places. It doesn't for a route trip saved under a
-    city in another region than its anchors. Without them, visits still may not overlap. Of the locks, only pins count, because the page
+    city in another region than its anchors. Transit legs aren't checked: their minutes
+    change with the date they were fetched on, so the cache may hold other ones than the plan
+    was made with. Where a leg isn't checked, visits still may not overlap. Of the locks, only pins count, because the page
     can save edits that wait for a re-optimize."""
     for lk in locks:
         if lk.type == "pin" and lk.time is not None:
@@ -604,12 +619,13 @@ def _check_sent_plan(result: dict, city: str, db: Session, pois, anchors, day_wi
         stop_buffer_min=buffers[2], day_modes=day_modes, dates=dates)
     engine = {}
     for m in dict.fromkeys(req.modes):
-        engine[m] = {single: cached_matrix_min(req.coords, single, CACHE_PATH, req.base_url)
+        engine[m] = {single: None if single == "transit" else
+                     cached_matrix_min(req.coords, single, CACHE_PATH, req.base_url)
                      for single in (("foot", "transit") if m == "mixed" else (m,))}
     left_out = {lk.poi_id for lk in locks if lk.type == "exclude"}
-    known = all(matrix is not None for by_mode in engine.values() for matrix in by_mode.values())
     try:
-        days = _plan_times(result.get("days", []))
+        result = _marks_that_hold(result, same_trip, dates)
+        days = _plan_times(result["days"])
         # A route plan can hold a place that has since left the trip's pool: it has hours too.
         others = {s["poi_id"] for d in days for s in d["stops"] if s["poi_id"]} - set(req.by_id)
         refs = [tuple(pid.split(":", 1)) for pid in others if ":" in pid]
@@ -617,7 +633,7 @@ def _check_sent_plan(result: dict, city: str, db: Session, pois, anchors, day_wi
             store.load_pois_by_refs(refs, db), dates, len(day_windows))
         problems = check_plan(
             days, day_windows, openings,
-            travel=_leg_times(req, [engine[m] for m in req.modes]) if known else None,
+            travel=_leg_times(req, [engine[m] for m in req.modes]),
             stop_buffer_min=req.stop_buffer_min,
             locks=[lk for lk in locks if lk.type == "pin" and lk.poi_id not in left_out],
             fresh=False)
@@ -628,6 +644,7 @@ def _check_sent_plan(result: dict, city: str, db: Session, pois, anchors, day_wi
             status_code=422,
             detail=f"Not saved: {describe(problems, len(day_windows))} "
                    "Move or remove that stop, or change the trip, then re-optimize and save again.")
+    return result
 
 
 # Stage 4: explain
@@ -1057,6 +1074,7 @@ def _trip_out(t, stops) -> dict:
             **({"return_mode": rd["return_mode"]} if "return_mode" in rd else {}),
             # HYL-74 tier 2: the day's own travel mode, from the result snapshot
             **({"mode": rd["mode"]} if "mode" in rd else {}),
+            **({"replanned": True} if rd.get("replanned") else {}),   # HYL-94, for the next save
         })
     out = {
         **_trip_summary(t, sum(len(d["stops"]) for d in days)),
@@ -1077,7 +1095,7 @@ def _trip_out(t, stops) -> dict:
     return out
 
 
-def _route_solve_and_meta(req: "TripCreate", db: Session):
+def _route_solve_and_meta(req: "TripCreate", db: Session, same_trip: bool = False):
     """Shared route-mode prep for create/update (HYL-68): load the (city, id) candidate pool,
     build per-day anchors, solve unless a result is supplied, and assemble the column meta.
     Returns (meta, result, anchor_dicts, poi_refs)."""
@@ -1101,8 +1119,9 @@ def _route_solve_and_meta(req: "TripCreate", db: Session):
             raise HTTPException(status_code=422,
                                 detail=f"Solve infeasible — nothing saved: {result.get('reason')}")
     else:
-        _check_sent_plan(result, req.city, db, pois, anchors, win, req.profile, req.locks,
-                         buffers, dm, _trip_dates(req.start_date, len(req.day_anchors)))
+        result = _check_sent_plan(
+            result, req.city, db, pois, anchors, win, req.profile, req.locks, buffers, dm,
+            _trip_dates(req.start_date, len(req.day_anchors)), same_trip)
     meta = dict(title=req.title, status=req.status, notes=req.notes, start_date=req.start_date,
                 num_days=len(req.day_anchors), day_windows=[list(w) for w in win], day_modes=dm,
                 profile=req.profile, balance=req.balance, mode="route", base_lat=None, base_lon=None,
@@ -1136,9 +1155,10 @@ def create_trip(req: TripCreate, db: Session = Depends(get_session)) -> dict:
             raise HTTPException(status_code=422,
                                 detail=f"Solve infeasible — nothing saved: {result.get('reason')}")
     else:
-        _check_sent_plan(result, req.city, db, list(store.load_pois(req.city, db).values()),
-                         [((base_lat, base_lon, None),) * 2] * req.days, win, req.profile,
-                         req.locks, buffers, dm, _trip_dates(req.start_date, req.days))
+        result = _check_sent_plan(
+            result, req.city, db, list(store.load_pois(req.city, db).values()),
+            [((base_lat, base_lon, None),) * 2] * req.days, win, req.profile, req.locks,
+            buffers, dm, _trip_dates(req.start_date, req.days), same_trip=False)
     meta = dict(title=req.title, status=req.status, notes=req.notes, start_date=req.start_date,
                 num_days=req.days, day_windows=[list(w) for w in win], day_modes=dm,
                 profile=req.profile, balance=req.balance,
@@ -1199,7 +1219,7 @@ def update_trip(trip_id: int, req: TripCreate, db: Session = Depends(get_session
     if t is None:
         raise HTTPException(status_code=404, detail=f"No trip {trip_id}")
     if req.mode == "route":
-        meta, result, anchors, poi_refs = _route_solve_and_meta(req, db)
+        meta, result, anchors, poi_refs = _route_solve_and_meta(req, db, same_trip=True)
         store.update_trip(t, meta, [lk.model_dump() for lk in req.locks], result, db,
                           anchors=anchors, poi_refs=poi_refs)
         return _trip_out(t, store.trip_stops(trip_id, db))
@@ -1217,9 +1237,10 @@ def update_trip(trip_id: int, req: TripCreate, db: Session = Depends(get_session
             raise HTTPException(status_code=422,
                                 detail=f"Solve infeasible — trip unchanged: {result.get('reason')}")
     else:
-        _check_sent_plan(result, t.city_slug, db, list(store.load_pois(t.city_slug, db).values()),
-                         [((base_lat, base_lon, None),) * 2] * req.days, win, req.profile,
-                         req.locks, buffers, dm, _trip_dates(req.start_date, req.days))
+        result = _check_sent_plan(
+            result, t.city_slug, db, list(store.load_pois(t.city_slug, db).values()),
+            [((base_lat, base_lon, None),) * 2] * req.days, win, req.profile, req.locks,
+            buffers, dm, _trip_dates(req.start_date, req.days), same_trip=True)
     meta = dict(title=req.title, status=req.status, notes=req.notes, start_date=req.start_date,
                 num_days=req.days, day_windows=[list(w) for w in win], day_modes=dm,
                 profile=req.profile, balance=req.balance,
@@ -1508,6 +1529,7 @@ def replan_day(trip_id: int, req: ReplanDayRequest,
         "buffer_min": (sum(d.get("buffer_in", 0) for d in done_dicts)
                        + solved_day["buffer_min"]),
         "return_hhmm": solved_day["return_hhmm"],
+        "replanned": True,      # the stops no longer follow from each other (check.py)
         # HYL-74: the fresh tail's last leg decides the return mode (mixed days only)
         **({"return_mode": solved_day["return_mode"]} if "return_mode" in solved_day else {}),
     }

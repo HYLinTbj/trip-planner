@@ -380,12 +380,69 @@ def test_a_day_replanned_on_the_go_can_be_saved_again(db, monkeypatch, tmp_path)
     for _ in range(2):      # saving keeps the done mark, so the next save knows it is history
         trip = main.update_trip(tid, _save_body(trip), db)
         assert [s["status"] for s in trip["days"][0]["stops"]] == ["done", "planned", "planned"]
+    assert "ALPHA is planned for 09:00, but opens at 15:00" in _refused(
+        lambda: main.create_trip(_save_body(trip), db))         # a copy is all still to come
+    _set_hours(db, "alpha", {"default": ("09:00", "18:00")})
     copy = main.create_trip(_save_body(trip), db)
-    assert copy["stops_done"] == 1
+    assert copy["stops_done"] == 0                  # a copy is a new trip, and still saves
+    assert main.create_trip(_save_body(copy), db)
+
+
+@pytest.mark.parametrize("sent_date", ["the plan's own", "moved by PATCH first"])
+def test_marks_do_not_follow_a_plan_to_new_dates(db, sent_date):  # noqa: F811
+    trip = _base_trip(db, start_date=date(2027, 3, 2))
+    for seq in range(3):
+        trip = main.patch_stop(trip["id"], 0, seq, main.StopStatusPatch(status="done"), db=db)
+    # The same trip on the same date keeps them, whatever the hours are now.
+    _set_hours(db, "bravo", {"wed": ("09:00", "18:00")})
+    assert main.update_trip(trip["id"], _save_body(trip), db)["stops_done"] == 3
+    if sent_date != "the plan's own":               # what the page's date box does
+        main.patch_trip(trip["id"], main.TripPatch(start_date=MONDAY), db=db)
+    moved = _save_body(trip, start_date=MONDAY)
+    assert "BRAVO is closed that day" in _refused(lambda: main.update_trip(trip["id"], moved, db))
+    assert "BRAVO is closed that day" in _refused(lambda: main.create_trip(moved, db))
+    wednesday = _save_body(trip, start_date=date(2027, 3, 3))
+    assert main.create_trip(wednesday, db)["stops_done"] == 0
+    assert main.update_trip(trip["id"], wednesday, db)["stops_done"] == 0
+
+
+@pytest.mark.parametrize("profile", ["foot", "transit", "mixed"])
+def test_a_replanned_day_is_not_held_to_older_travel_times(db, monkeypatch, tmp_path, profile):  # noqa: F811
+    # The replan rode on 10-minute legs. The cache still says 12 for the whole trip.
+    cache = tmp_path / "matrix_cache.json"
+    monkeypatch.setattr(main, "CACHE_PATH", cache)
+
+    def legs(n, minutes):
+        return [[0 if i == j else minutes for j in range(n)] for i in range(n)]
+
+    monkeypatch.setattr(main, "get_matrix_min", lambda coords, **_: legs(len(coords), 10))
+    monkeypatch.setattr(main, "get_mixed_matrix_min", lambda coords, **_: (
+        legs(len(coords), 10), [["transit"] * len(coords) for _ in coords],
+        {"foot": legs(len(coords), 30), "transit": legs(len(coords), 10)}))
+    monkeypatch.setattr(main, "retime_plan", lambda *a, **k: None)
+    tid = _base_trip(db)["id"]
+    store.get_trip(tid, db).profile = profile
+    db.commit()
+    trip = main.replan_day(tid, main.ReplanDayRequest(day_index=0, now="08:30"), db=db)
+    base = (39.75, -104.99)
+    coords = [base, base, (39.70, -104.90), (39.71, -104.91), (39.72, -104.92)]
+    url = main._engine_url("denver", db)
+    cache.write_text(json.dumps({_key(coords, p, url): legs(5, 12) for p in ("foot", "transit")}))
+    for _ in range(2):
+        trip = main.update_trip(tid, _save_body(trip, profile=profile), db)
+    # Not replanned: a walk is still held to the cache, a ride never is.
+    del trip["days"][0]["replanned"]
+    if profile == "foot":
+        assert "can't be reached before" in _refused(
+            lambda: main.update_trip(tid, _save_body(trip, profile=profile), db))
+    else:
+        assert main.update_trip(tid, _save_body(trip, profile=profile), db)
 
 
 def test_an_unknown_mark_is_saved_as_planned(db):  # noqa: F811
-    trip = _base_trip(db, stops=[{**_stop("alpha", 540), "status": "lost"}])
+    trip = _base_trip(db)
+    trip["days"][0]["stops"][0]["status"] = "lost"
+    trip = main.update_trip(trip["id"], _save_body(trip), db)
     assert trip["days"][0]["stops"][0]["status"] == "planned"
 
 
