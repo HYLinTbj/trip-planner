@@ -518,7 +518,8 @@ const VIOLATION_WORDS = {
 };
 function retimeTag(rs) {
   if (!rs) return "";
-  const warn = rs.violation ? ` <span class="warn" title="${VIOLATION_WORDS[rs.violation] || "breaks the schedule"}">⚠</span>` : "";
+  const closes = rs.violation === "closes" && rs.closes_hhmm ? ` closes ${esc(rs.closes_hhmm)}` : "";
+  const warn = rs.violation ? ` <span class="warn" title="${VIOLATION_WORDS[rs.violation] || "breaks the schedule"}">⚠${closes}</span>` : "";
   if (rs.delta_min >= 1) return ` <span class="retime" title="with real transit times">→ ${rs.arrival_retimed_hhmm}</span>${warn}`;
   return warn;
 }
@@ -1203,7 +1204,12 @@ async function saveCurrent(forceNew) {
       method: id ? "PUT" : "POST",
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(tripBody(title)),
     });
-    if (!res.ok) { setStatus(`Save failed: ${res.status} ${await res.text()}`, true); return; }
+    if (!res.ok) {   // a 422 says which stop doesn't hold up, and what to do
+      let msg = await res.text();
+      try { const { detail } = JSON.parse(msg); if (typeof detail === "string") msg = detail; } catch (e) { /* raw text */ }
+      setStatus(`⚠ ${msg}`, true);
+      return;
+    }
     const t = await res.json();
     currentTrip = { id: t.id, title: t.title, status: t.status, start_date: t.start_date, notes: t.notes };
     renderTripHeader();

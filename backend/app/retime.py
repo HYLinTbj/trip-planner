@@ -20,7 +20,7 @@ Legs the engine can't re-time (no route at that hour) silently keep their matrix
 value: re-timing is best-effort.
 """
 
-from .hours import DayIntervals, visit_starts
+from .hours import DAY, DayIntervals, visit_starts
 from .solver import hhmm_to_min, min_to_hhmm
 
 
@@ -123,6 +123,9 @@ def retime_plan(
                 "arrival_retimed_hhmm": min_to_hhmm(arr),
                 "delta_min": arr - s["arrival"],
                 "violation": violation,
+                # When the place closes that day, for the stop's warning (HYL-341).
+                **({"closes_hhmm": min_to_hhmm(opening[-1][1] % DAY)}
+                   if violation == "closes" and opening else {}),
             })
             prev_dep = arr + s["dwell"]
             prev_pt = (s["lat"], s["lon"])
