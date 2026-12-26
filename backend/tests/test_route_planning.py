@@ -166,13 +166,20 @@ def _uniform_modes(n, mode):
     return [[mode] * n for _ in range(n)]
 
 
+def _mixed_line(positions, mode):
+    """What get_mixed_matrix_min returns when `mode` wins every leg."""
+    m = matrix_from_positions(positions, gap=10)
+    slower = [[2 * v for v in row] for row in m]
+    other = "foot" if mode == "transit" else "transit"
+    return m, _uniform_modes(len(m), mode), {mode: m, other: slower}
+
+
 def test_mixed_profile_uses_min_matrix_and_annotates_modes(monkeypatch):
     monkeypatch.setattr(main.places, "region_for_points", lambda pts: "west")
     monkeypatch.setattr(main, "get_matrix_min",
                         lambda *a, **k: (_ for _ in ()).throw(AssertionError("wrong builder")))
     monkeypatch.setattr(main, "get_mixed_matrix_min",
-                        lambda coords, **kw: (matrix_from_positions([0, 10, 3, 7], gap=10),
-                                              _uniform_modes(4, "transit")))
+                        lambda coords, **kw: _mixed_line([0, 10, 3, 7], "transit"))
     monkeypatch.setattr(main, "retime_plan", lambda *a, **k: None)
 
     pois = [make_poi("p1", lat=3, lon=0), make_poi("p2", lat=7, lon=0)]
@@ -281,8 +288,7 @@ def test_day_modes_builds_one_matrix_per_distinct_mode(monkeypatch):
 
     monkeypatch.setattr(main, "get_matrix_min", fake_get)
     monkeypatch.setattr(main, "get_mixed_matrix_min",
-                        lambda coords, **kw: (matrix_from_positions(positions, gap=10),
-                                              _uniform_modes(len(positions), "transit")))
+                        lambda coords, **kw: _mixed_line(positions, "transit"))
     monkeypatch.setattr(main, "retime_plan", lambda *a, **k: None)
 
     pois = [make_poi("p1", lat=3, lon=0), make_poi("p2", lat=7, lon=0)]
@@ -443,8 +449,7 @@ def test_retime_depart_iso_skips_past_midnight(monkeypatch):
 def _mixed_harness(monkeypatch, mode_matrix_value):
     monkeypatch.setattr(main.places, "region_for_points", lambda pts: "west")
     monkeypatch.setattr(main, "get_mixed_matrix_min",
-                        lambda coords, **kw: (matrix_from_positions([0, 10, 3, 7], gap=10),
-                                              _uniform_modes(4, mode_matrix_value)))
+                        lambda coords, **kw: _mixed_line([0, 10, 3, 7], mode_matrix_value))
     monkeypatch.setattr(main, "retime_plan", lambda *a, **k: None)
     pois = [make_poi("p1", lat=3, lon=0), make_poi("p2", lat=7, lon=0)]
     anchors = [((0, 0, "A"), (10, 0, "B"))]
