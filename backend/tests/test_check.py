@@ -377,7 +377,16 @@ def test_a_day_replanned_on_the_go_can_be_saved_again(db, monkeypatch, tmp_path)
     trip = main.replan_day(tid, main.ReplanDayRequest(day_index=0, now="09:40"), db=db)
     assert trip["days"][0]["stops"][1]["arrival"] < 600
     _set_hours(db, "alpha", {"default": ("15:00", "18:00")})    # history isn't held to hours
-    assert main.update_trip(tid, _save_body(trip), db)
+    for _ in range(2):      # saving keeps the done mark, so the next save knows it is history
+        trip = main.update_trip(tid, _save_body(trip), db)
+        assert [s["status"] for s in trip["days"][0]["stops"]] == ["done", "planned", "planned"]
+    copy = main.create_trip(_save_body(trip), db)
+    assert copy["stops_done"] == 1
+
+
+def test_an_unknown_mark_is_saved_as_planned(db):  # noqa: F811
+    trip = _base_trip(db, stops=[{**_stop("alpha", 540), "status": "lost"}])
+    assert trip["days"][0]["stops"][0]["status"] == "planned"
 
 
 def _base_trip_again(db):  # noqa: F811

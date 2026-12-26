@@ -590,8 +590,9 @@ def _check_sent_plan(result: dict, city: str, db: Session, pois, anchors, day_wi
     """Check a plan the client sent to be saved, before anything is stored. 422 when it
     doesn't hold up against the trip it is saved with: its dates, hours, pins and buffers.
 
-    No engine is asked: legs are checked when the matrix cache still has this trip's travel
-    times, which it does right after a solve. Of the locks, only pins count, because the page
+    No engine is asked: legs are checked when the matrix cache has this trip's travel times,
+    which it does after a solve of the same places. It doesn't for a route trip saved under a
+    city in another region than its anchors. Without them, visits still may not overlap. Of the locks, only pins count, because the page
     can save edits that wait for a re-optimize."""
     for lk in locks:
         if lk.type == "pin" and lk.time is not None:
