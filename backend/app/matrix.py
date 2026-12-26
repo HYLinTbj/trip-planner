@@ -100,15 +100,30 @@ def get_matrix_min(
     return matrix
 
 
+def cached_matrix_min(
+    coords: list[tuple[float, float]],
+    profile: str,
+    cache_path: str | Path,
+    base_url: str,
+) -> list[list[int]] | None:
+    """The matrix `get_matrix_min` stored for exactly these inputs, or None. Never asks the
+    engine, and a missing or unreadable cache is just a miss."""
+    try:
+        return json.loads(Path(cache_path).read_text()).get(_key(coords, profile, base_url))
+    except (OSError, ValueError):
+        return None
+
+
 def get_mixed_matrix_min(
     coords: list[tuple[float, float]],
     cache_path: str | Path | None = None,
     base_url: str | None = None,
-) -> tuple[list[list[int]], list[list[str]]]:
+) -> tuple[list[list[int]], list[list[str]], dict[str, list[list[int]]]]:
     """HYL-74 `mixed` profile: every leg independently takes the faster of walk vs
     transit (freely mixable modes — no vehicle to keep track of). Returns the
     element-wise min of the foot and transit matrices plus a parallel N x N mode
-    matrix ("foot" | "transit") recording which mode won each arc.
+    matrix ("foot" | "transit") recording which mode won each arc, and the two source
+    matrices by mode, for the checker (check.py) to look a leg up in.
 
     Both source matrices go through `get_matrix_min` and are cached under their own
     profile keys; the derived min is NOT cached (it's cheap to recombine, and caching
@@ -124,4 +139,4 @@ def get_mixed_matrix_min(
     merged = [[min(f, t) for f, t in zip(fr, tr)] for fr, tr in zip(foot, transit)]
     modes = [["transit" if t < f else "foot" for f, t in zip(fr, tr)]
              for fr, tr in zip(foot, transit)]
-    return merged, modes
+    return merged, modes, {"foot": foot, "transit": transit}

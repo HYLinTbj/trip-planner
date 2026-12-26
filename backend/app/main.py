@@ -8,6 +8,7 @@ process serves every city — the phase 3 picker will pass it explicitly.
 Run:  bash scripts/serve.sh   (→ http://localhost:8000)
 """
 
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from sqlalchemy.orm import Session
 
 from . import places, store
 from .candidates import ground
+from .check import Travel, check_plan, describe
 from .db import get_session
 from .engine import (DEFAULT_PROFILE, ROUTING_ENGINE, base_url as engine_base_url,
                      depart_date as engine_depart_date,
@@ -34,12 +36,13 @@ from .engine import (DEFAULT_PROFILE, ROUTING_ENGINE, base_url as engine_base_ur
 from .geocode import reverse as geocode_reverse, search as geocode_search
 from .hours import DayIntervals, trip_windows
 from .llm import LLMNotConfigured, propose_candidates
-from .matrix import get_matrix_min, get_mixed_matrix_min, inflate_travel
+from .matrix import cached_matrix_min, get_matrix_min, get_mixed_matrix_min, inflate_travel
 from .models import POI, DayAnchor, DayWindow, Lock, POICreate, SuggestRequest
 from .retime import apply_retimed_arcs, retime_plan
 from .solver import hhmm_to_min, min_to_hhmm, plan_trip
 
 app = FastAPI(title="Trip Planner")
+log = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parents[2]
 CACHE_PATH = ROOT / "data" / "matrix_cache.json"
@@ -303,10 +306,13 @@ class _SolveRequest:
 @dataclass(frozen=True)
 class _ModeMatrices:
     """One travel mode's minutes. `inflated` (raw + the HYL-72 travel buffer) is what the
-    solver plans on; with no buffer it is the same object as `raw`."""
+    solver plans on; with no buffer it is the same object as `raw`. `engine` is what the
+    routing engine said, by single mode (foot and transit for `mixed`). Re-timing never
+    changes it, and only the checker reads it."""
     raw: list[list[int]]
     inflated: list[list[int]]
     mode: list[list[str]] | None      # per-arc foot/transit, `mixed` only
+    engine: dict[str, list[list[int]]]
 
 
 @dataclass
@@ -382,26 +388,26 @@ def _travel_times(req: _SolveRequest) -> dict[str, _ModeMatrices]:
         mats = {}
         for m in dict.fromkeys(req.modes):
             if m == "mixed":
-                raw, mode = get_mixed_matrix_min(req.coords, cache_path=str(CACHE_PATH),
-                                                 base_url=req.base_url)
+                raw, mode, engine = get_mixed_matrix_min(
+                    req.coords, cache_path=str(CACHE_PATH), base_url=req.base_url)
             else:
                 raw = get_matrix_min(req.coords, profile=m, cache_path=str(CACHE_PATH),
                                      base_url=req.base_url)
-                mode = None
-            mats[m] = _with_buffer(req, raw, mode)
+                mode, engine = None, {m: raw}
+            mats[m] = _with_buffer(req, raw, mode, engine)
         return mats
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"Routing engine unreachable: {exc}") from exc
 
 
-def _with_buffer(req: _SolveRequest, raw, mode) -> _ModeMatrices:
+def _with_buffer(req: _SolveRequest, raw, mode, engine) -> _ModeMatrices:
     """Pad every leg for contingency (kept out of the on-disk cache so it stays
     buffer-agnostic). The solve runs on the inflated matrix, but the raw one is kept
     alongside so reporting can split real travel from the reserved buffer (HYL-92). For
     mixed, modes were decided on the raw min — inflation is monotonic, so it can't flip
     which mode won an arc."""
     return _ModeMatrices(
-        raw=raw, mode=mode,
+        raw=raw, mode=mode, engine=engine,
         inflated=inflate_travel(raw, req.travel_buffer_pct, req.travel_buffer_min))
 
 
@@ -517,7 +523,7 @@ def _reprice(req: _SolveRequest, solved: _SolvePass, foot_matrix) -> dict[str, _
         changed += apply_retimed_arcs(
             raw, solved.retiming["days"], solved.days, req.node_of, req.day_anchors,
             day_modes=gate, foot=foot_matrix if m == "mixed" else None, mode_matrix=mode)
-        mats[m] = _with_buffer(req, raw, mode)
+        mats[m] = _with_buffer(req, raw, mode, mats[m].engine)
     return mats if changed else None
 
 
@@ -536,8 +542,109 @@ def _drift_score(rt: dict) -> tuple[int, int]:
 # Stage 3: check
 
 def _check(req: _SolveRequest, solved: _SolvePass) -> None:
-    """Empty until HYL-346 adds the independent checker. It reads `solved.mats`, the
-    travel times the returned plan was solved on."""
+    """Have the independent checker (check.py) read the plan about to be returned. If it
+    disagrees with the solver, the solver is wrong: block the plan, so no caller can show or
+    save it, and say which stop failed and why (HYL-341). A stop that only re-timing makes
+    late is not a failure. It keeps its warning in `retiming`."""
+    if not solved.feasible:
+        return
+    problems = check_plan(
+        _plan_times(solved.days), req.day_windows, req.poi_windows,
+        travel=_leg_times(req, [solved.mats[m].engine for m in req.modes]),
+        stop_buffer_min=req.stop_buffer_min,
+        dwell={p.id: p.dwell_min for p in req.pois}, locks=req.locks)
+    if not problems:
+        return
+    log.error("The checker rejected a plan: %s", problems)
+    solved.result = {
+        "feasible": False,
+        "reason": "The planner made a mistake, so this plan isn't used: "
+                  + describe(problems, len(req.day_windows)),
+        "days": [], "dropped": [], "auto_dropped": [],
+        "total_travel_min": 0, "total_buffer_min": 0,
+    }
+    solved.days = []
+    solved.retiming = None
+
+
+def _leg_times(req: _SolveRequest, engine: list[dict]) -> Travel:
+    return Travel(engine, req.node_of, req.day_anchors,
+                  req.travel_buffer_pct, req.travel_buffer_min)
+
+
+def _plan_times(days: list[dict]) -> list[dict]:
+    """A shaped plan's days as the checker reads them. Missing times count as 0, as they do
+    when the plan is stored."""
+    return [{"stops": [{"poi_id": s.get("poi_id"), "name": s.get("name") or "A stop",
+                        "arrival": int(s.get("arrival", 0)),
+                        "departure": int(s.get("departure", 0)),
+                        "mode_in": s.get("mode_in"), "status": s.get("status")}
+                       for s in d.get("stops", [])],
+             "return_min": hhmm_to_min(d["return_hhmm"]) if d.get("return_hhmm") else None,
+             "return_mode": d.get("return_mode"), "replanned": d.get("replanned")}
+            for d in days]
+
+
+def _marks_that_hold(result: dict, same_trip: bool, dates: list[date] | None) -> dict:
+    """The sent plan with done/skipped marks only on days of the same trip that still have
+    the date they were marked on. A copy, or a day moved to another date, is a plan again."""
+    def day_out(i: int, d: dict) -> dict:
+        now = dates[i].isoformat() if dates and i < len(dates) else None
+        if same_trip and d.get("date") == now:
+            return d
+        return {**d, "stops": [{**s, "status": "planned"} for s in d.get("stops", [])]}
+
+    return {**result, "days": [day_out(i, d) for i, d in enumerate(result.get("days", []))]}
+
+
+def _check_sent_plan(result: dict, city: str, db: Session, pois, anchors, day_windows, profile,
+                     locks, buffers, day_modes, dates, same_trip: bool) -> dict:
+    """Check a plan the client sent to be saved, before anything is stored, and return it as
+    it should be stored. 422 when it doesn't hold up against the trip it is saved with: its
+    dates, hours, pins and buffers. `same_trip` = it replaces the trip it came from.
+
+    No engine is asked: legs are checked when the matrix cache has this trip's travel times,
+    which it does after a solve of the same places. It doesn't for a route trip saved under a
+    city in another region than its anchors. Transit legs aren't checked: their minutes
+    change with the date they were fetched on, so the cache may hold other ones than the plan
+    was made with. Where a leg isn't checked, visits still may not overlap. Of the locks, only pins count, because the page
+    can save edits that wait for a re-optimize."""
+    for lk in locks:
+        if lk.type == "pin" and lk.time is not None:
+            _parse_hhmm(lk.time, "Pinned arrival time")
+    req = _SolveRequest(
+        pois=pois, anchors=anchors, day_windows=day_windows, balance=0, time_limit=0,
+        profile=profile or DEFAULT_PROFILE, base_url=_engine_url(city, db), locks=locks,
+        base=None, travel_buffer_pct=buffers[0], travel_buffer_min=buffers[1],
+        stop_buffer_min=buffers[2], day_modes=day_modes, dates=dates)
+    engine = {}
+    for m in dict.fromkeys(req.modes):
+        engine[m] = {single: None if single == "transit" else
+                     cached_matrix_min(req.coords, single, CACHE_PATH, req.base_url)
+                     for single in (("foot", "transit") if m == "mixed" else (m,))}
+    left_out = {lk.poi_id for lk in locks if lk.type == "exclude"}
+    try:
+        result = _marks_that_hold(result, same_trip, dates)
+        days = _plan_times(result["days"])
+        # A route plan can hold a place that has since left the trip's pool: it has hours too.
+        others = {s["poi_id"] for d in days for s in d["stops"] if s["poi_id"]} - set(req.by_id)
+        refs = [tuple(pid.split(":", 1)) for pid in others if ":" in pid]
+        openings = req.poi_windows | trip_windows(
+            store.load_pois_by_refs(refs, db), dates, len(day_windows))
+        problems = check_plan(
+            days, day_windows, openings,
+            travel=_leg_times(req, [engine[m] for m in req.modes]),
+            stop_buffer_min=req.stop_buffer_min,
+            locks=[lk for lk in locks if lk.type == "pin" and lk.poi_id not in left_out],
+            fresh=False)
+    except (AttributeError, OverflowError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="Not saved: the plan can't be read.") from exc
+    if problems:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Not saved: {describe(problems, len(day_windows))} "
+                   "Move or remove that stop, or change the trip, then re-optimize and save again.")
+    return result
 
 
 # Stage 4: explain
@@ -967,6 +1074,7 @@ def _trip_out(t, stops) -> dict:
             **({"return_mode": rd["return_mode"]} if "return_mode" in rd else {}),
             # HYL-74 tier 2: the day's own travel mode, from the result snapshot
             **({"mode": rd["mode"]} if "mode" in rd else {}),
+            **({"replanned": True} if rd.get("replanned") else {}),   # HYL-94, for the next save
         })
     out = {
         **_trip_summary(t, sum(len(d["stops"]) for d in days)),
@@ -987,7 +1095,7 @@ def _trip_out(t, stops) -> dict:
     return out
 
 
-def _route_solve_and_meta(req: "TripCreate", db: Session):
+def _route_solve_and_meta(req: "TripCreate", db: Session, same_trip: bool = False):
     """Shared route-mode prep for create/update (HYL-68): load the (city, id) candidate pool,
     build per-day anchors, solve unless a result is supplied, and assemble the column meta.
     Returns (meta, result, anchor_dicts, poi_refs)."""
@@ -1000,8 +1108,9 @@ def _route_solve_and_meta(req: "TripCreate", db: Session):
     buffers = (req.travel_buffer_pct, req.travel_buffer_min, req.stop_buffer_min)
     dm = _day_modes(req.day_modes, len(req.day_anchors))
     result = req.result
-    # Solve now (this is where the within-region guard runs); a client-supplied result is
-    # trusted as-is — same as base mode — since it came from a prior region-checked solve.
+    # Solve now (this is where the within-region guard runs). A client-supplied result came
+    # from a prior region-checked solve, so its region isn't looked up again — same as base
+    # mode, it only goes through the checker.
     if result is None:   # the server's plan is the source of truth
         result = _run_route(pois, anchors, req.start, req.end, req.balance, req.time_limit,
                             req.profile, req.locks, win, buffers, dm,
@@ -1009,6 +1118,10 @@ def _route_solve_and_meta(req: "TripCreate", db: Session):
         if not result.get("feasible", True):
             raise HTTPException(status_code=422,
                                 detail=f"Solve infeasible — nothing saved: {result.get('reason')}")
+    else:
+        result = _check_sent_plan(
+            result, req.city, db, pois, anchors, win, req.profile, req.locks, buffers, dm,
+            _trip_dates(req.start_date, len(req.day_anchors)), same_trip)
     meta = dict(title=req.title, status=req.status, notes=req.notes, start_date=req.start_date,
                 num_days=len(req.day_anchors), day_windows=[list(w) for w in win], day_modes=dm,
                 profile=req.profile, balance=req.balance, mode="route", base_lat=None, base_lon=None,
@@ -1041,6 +1154,11 @@ def create_trip(req: TripCreate, db: Session = Depends(get_session)) -> dict:
         if not result.get("feasible", True):
             raise HTTPException(status_code=422,
                                 detail=f"Solve infeasible — nothing saved: {result.get('reason')}")
+    else:
+        result = _check_sent_plan(
+            result, req.city, db, list(store.load_pois(req.city, db).values()),
+            [((base_lat, base_lon, None),) * 2] * req.days, win, req.profile, req.locks,
+            buffers, dm, _trip_dates(req.start_date, req.days), same_trip=False)
     meta = dict(title=req.title, status=req.status, notes=req.notes, start_date=req.start_date,
                 num_days=req.days, day_windows=[list(w) for w in win], day_modes=dm,
                 profile=req.profile, balance=req.balance,
@@ -1101,7 +1219,7 @@ def update_trip(trip_id: int, req: TripCreate, db: Session = Depends(get_session
     if t is None:
         raise HTTPException(status_code=404, detail=f"No trip {trip_id}")
     if req.mode == "route":
-        meta, result, anchors, poi_refs = _route_solve_and_meta(req, db)
+        meta, result, anchors, poi_refs = _route_solve_and_meta(req, db, same_trip=True)
         store.update_trip(t, meta, [lk.model_dump() for lk in req.locks], result, db,
                           anchors=anchors, poi_refs=poi_refs)
         return _trip_out(t, store.trip_stops(trip_id, db))
@@ -1118,6 +1236,11 @@ def update_trip(trip_id: int, req: TripCreate, db: Session = Depends(get_session
         if not result.get("feasible", True):
             raise HTTPException(status_code=422,
                                 detail=f"Solve infeasible — trip unchanged: {result.get('reason')}")
+    else:
+        result = _check_sent_plan(
+            result, t.city_slug, db, list(store.load_pois(t.city_slug, db).values()),
+            [((base_lat, base_lon, None),) * 2] * req.days, win, req.profile, req.locks,
+            buffers, dm, _trip_dates(req.start_date, req.days), same_trip=True)
     meta = dict(title=req.title, status=req.status, notes=req.notes, start_date=req.start_date,
                 num_days=req.days, day_windows=[list(w) for w in win], day_modes=dm,
                 profile=req.profile, balance=req.balance,
@@ -1406,6 +1529,7 @@ def replan_day(trip_id: int, req: ReplanDayRequest,
         "buffer_min": (sum(d.get("buffer_in", 0) for d in done_dicts)
                        + solved_day["buffer_min"]),
         "return_hhmm": solved_day["return_hhmm"],
+        "replanned": True,      # the stops no longer follow from each other (check.py)
         # HYL-74: the fresh tail's last leg decides the return mode (mixed days only)
         **({"return_mode": solved_day["return_mode"]} if "return_mode" in solved_day else {}),
     }

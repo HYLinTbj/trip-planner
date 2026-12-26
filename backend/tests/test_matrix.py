@@ -129,7 +129,7 @@ def test_mixed_takes_elementwise_min_and_records_mode(monkeypatch):
         [[0.0, 1200.0], [1200.0, 0.0]],     # foot: 20 min each way
         [[0.0, 300.0], [600.0, 0.0]],       # transit: 5 min out, 10 min back
     ))
-    m, modes = get_mixed_matrix_min([(0, 0), (1, 1)], base_url="http://test")
+    m, modes, _ = get_mixed_matrix_min([(0, 0), (1, 1)], base_url="http://test")
     assert m == [[0, 5], [10, 0]]
     assert modes[0][1] == "transit" and modes[1][0] == "transit"
     assert modes[0][0] == "foot"            # diagonal is inert foot
@@ -140,7 +140,7 @@ def test_mixed_tie_goes_to_foot(monkeypatch):
         [[0.0, 600.0], [600.0, 0.0]],
         [[0.0, 600.0], [600.0, 0.0]],
     ))
-    m, modes = get_mixed_matrix_min([(0, 0), (1, 1)], base_url="http://test")
+    m, modes, _ = get_mixed_matrix_min([(0, 0), (1, 1)], base_url="http://test")
     assert m[0][1] == 10
     assert modes[0][1] == "foot"
 
@@ -150,7 +150,7 @@ def test_mixed_one_sided_unreachable_picks_reachable_mode(monkeypatch):
         [[0.0, 1200.0], [1200.0, 0.0]],     # foot fine both ways
         [[0.0, None], [300.0, 0.0]],        # transit dead outbound, 5 min back
     ))
-    m, modes = get_mixed_matrix_min([(0, 0), (1, 1)], base_url="http://test")
+    m, modes, _ = get_mixed_matrix_min([(0, 0), (1, 1)], base_url="http://test")
     assert m[0][1] == 20 and modes[0][1] == "foot"       # transit dead -> walk
     assert m[1][0] == 5 and modes[1][0] == "transit"
 
@@ -161,7 +161,7 @@ def test_mixed_both_unreachable_stays_unreachable(monkeypatch):
         [[0.0, None], [None, 0.0]],
         [[0.0, None], [None, 0.0]],
     ))
-    m, modes = get_mixed_matrix_min([(0, 0), (1, 1)], base_url="http://test")
+    m, modes, _ = get_mixed_matrix_min([(0, 0), (1, 1)], base_url="http://test")
     assert m[0][1] == UNREACHABLE
     assert modes[0][1] == "foot"            # inert — the solver never rides this arc
 
@@ -191,7 +191,7 @@ def test_mixed_foot_half_still_symmetric_repaired(monkeypatch):
         [[0.0, 300.0], [None, 0.0]],
         [[0.0, None], [None, 0.0]],
     ))
-    m, modes = get_mixed_matrix_min([(0, 0), (1, 1)], base_url="http://test")
+    m, modes, _ = get_mixed_matrix_min([(0, 0), (1, 1)], base_url="http://test")
     assert m[1][0] == 5 and modes[1][0] == "foot"
 
 
