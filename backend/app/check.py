@@ -16,6 +16,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 DAY = 1440          # minutes; a leg this long means there is no route
+HISTORY = ("done", "skipped")
 
 Matrix = Sequence[Sequence[int]]
 
@@ -83,8 +84,7 @@ def check_plan(
       traveler's position, so its stops aren't checked against each other.
     """
     problems: list[Problem] = []
-    placed: dict[str, tuple[int, int]] = {}         # place id -> (day, arrival)
-    settled: set[str] = set()
+    seen: set[str] = set()
 
     for d, day in enumerate(days):
         stops = day["stops"]
@@ -108,11 +108,10 @@ def check_plan(
                 problems.append(Problem(d, pid, f"{name} {text}"))
 
             if pid is not None:
-                if pid in placed:
+                if pid in seen:
                     report("is in the plan twice")
-                placed[pid] = (d, arrival)
-            if not fresh and s.get("status") in ("done", "skipped"):
-                settled.add(pid)
+                seen.add(pid)
+            if not fresh and s.get("status") in HISTORY:
                 here = free_at = None
                 continue
 
@@ -153,8 +152,7 @@ def check_plan(
             problems.append(Problem(d, None, f"the day runs until {_clock(latest)}, "
                                              f"past its end at {_clock(day_end)}"))
 
-    names = {s["poi_id"]: s["name"] for day in days for s in day["stops"]}
-    problems += _against_locks(locks, placed, settled, names, len(day_windows))
+    problems += check_locks(days, locks, len(day_windows), fresh=fresh)
     return sorted(problems, key=lambda p: p.day)
 
 
@@ -184,9 +182,14 @@ def _against_hours(days, d: int, arrival: int, departure: int) -> str | None:
     return f"is planned for {_clock(arrival)}, but closes at {_clock(opening[-1][1])}"
 
 
-def _against_locks(locks, placed, settled, names, num_days: int) -> list[Problem]:
+def check_locks(days: Sequence[Mapping], locks: Sequence, num_days: int,
+                *, fresh: bool = True) -> list[Problem]:
     """What each locked place asks for, against where the plan put it. Of two locks that
-    contradict each other, the later one holds."""
+    contradict each other, the later one holds. `days` and `fresh` as in check_plan."""
+    stops = [(d, s) for d, day in enumerate(days) for s in day["stops"]]
+    placed = {s["poi_id"]: (d, s["arrival"]) for d, s in stops}
+    names = {s["poi_id"]: s["name"] for _, s in stops}
+    settled = {s["poi_id"] for _, s in stops if not fresh and s.get("status") in HISTORY}
     excluded, wanted, days, pins = set(), {}, {}, {}
     for lk in locks:
         if lk.type == "exclude":

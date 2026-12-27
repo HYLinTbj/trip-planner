@@ -1216,7 +1216,8 @@ async function saveCurrent(forceNew) {
     render(t);            // re-render from the saved payload: the on-screen plan is the
                           // saved state again, so the Today panel can (re)surface
     await loadTrips();
-    setStatus(`Saved “${t.title}”.`);
+    const warn = (t.warnings || []).join(" · ");     // such as a pin the plan doesn't follow yet
+    setStatus(`Saved “${t.title}”.${warn ? ` ⚠ ${warn}` : ""}`, !!warn);
   } catch (e) { setStatus("Network error while saving.", true); }
   finally { setBusy(false); }
 }

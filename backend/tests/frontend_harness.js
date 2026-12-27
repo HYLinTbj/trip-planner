@@ -36,5 +36,5 @@ const context = vm.createContext({
 });
 context.window = context;
 vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), context);
-const out = vm.runInContext(fs.readFileSync(0, "utf8"), context);
-process.stdout.write(JSON.stringify(out));
+Promise.resolve(vm.runInContext(fs.readFileSync(0, "utf8"), context))
+  .then((out) => process.stdout.write(JSON.stringify(out)));

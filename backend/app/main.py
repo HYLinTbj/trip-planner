@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 
 from . import places, store
 from .candidates import ground
-from .check import Travel, check_plan, describe
+from .check import Travel, check_locks, check_plan, describe
 from .db import get_session
 from .engine import (DEFAULT_PROFILE, ROUTING_ENGINE, base_url as engine_base_url,
                      depart_date as engine_depart_date,
@@ -585,6 +585,22 @@ def _plan_times(days: list[dict]) -> list[dict]:
             for d in days]
 
 
+def _timed_pins(locks: list[Lock]) -> list[dict]:
+    """The pins that ask for a time, in the shape a plan carries them."""
+    left_out = {lk.poi_id for lk in locks if lk.type == "exclude"}
+    return [{"poi_id": lk.poi_id, "day": lk.day, "time": lk.time} for lk in locks
+            if lk.type == "pin" and lk.time and lk.poi_id not in left_out]
+
+
+def _pin_warning(days: list[dict], locks: list[dict], num_days: int) -> str | None:
+    """What to say about a saved trip whose plan doesn't follow all of its pins yet."""
+    pins = [Lock(type="pin", **p) for p in _timed_pins([Lock(**lk) for lk in locks])
+            if _HHMM_RE.match(p["time"])]
+    problems = check_locks(days, pins, num_days, fresh=False)
+    return (f"Not in the plan yet: {describe(problems, num_days)} "
+            "Re-optimize, or replan the day." if problems else None)
+
+
 def _marks_that_hold(result: dict, same_trip: bool, dates: list[date] | None) -> dict:
     """The sent plan with done/skipped marks only on days of the same trip that still have
     the date they were marked on. A copy, or a day moved to another date, is a plan again."""
@@ -607,8 +623,9 @@ def _check_sent_plan(result: dict, city: str, db: Session, pois, anchors, day_wi
     which it does after a solve of the same places. It doesn't for a route trip saved under a
     city in another region than its anchors. Transit legs aren't checked: their minutes
     change with the date they were fetched on, so the cache may hold other ones than the plan
-    was made with. Where a leg isn't checked, visits still may not overlap. Of the locks, only pins count, because the page
-    can save edits that wait for a re-optimize."""
+    was made with. Where a leg isn't checked, visits still may not overlap. Of the locks, only
+    pins the plan was solved with count. The page can save edits that wait for a re-optimize,
+    and a pin has to be saved before replan-day can follow it: _trip_out warns about those."""
     for lk in locks:
         if lk.type == "pin" and lk.time is not None:
             _parse_hhmm(lk.time, "Pinned arrival time")
@@ -622,9 +639,10 @@ def _check_sent_plan(result: dict, city: str, db: Session, pois, anchors, day_wi
         engine[m] = {single: None if single == "transit" else
                      cached_matrix_min(req.coords, single, CACHE_PATH, req.base_url)
                      for single in (("foot", "transit") if m == "mixed" else (m,))}
-    left_out = {lk.poi_id for lk in locks if lk.type == "exclude"}
+    pins = _timed_pins(locks)
     try:
         result = _marks_that_hold(result, same_trip, dates)
+        result["solved_pins"] = [p for p in pins if p in (result.get("solved_pins") or [])]
         days = _plan_times(result["days"])
         # A route plan can hold a place that has since left the trip's pool: it has hours too.
         others = {s["poi_id"] for d in days for s in d["stops"] if s["poi_id"]} - set(req.by_id)
@@ -635,7 +653,7 @@ def _check_sent_plan(result: dict, city: str, db: Session, pois, anchors, day_wi
             days, day_windows, openings,
             travel=_leg_times(req, [engine[m] for m in req.modes]),
             stop_buffer_min=req.stop_buffer_min,
-            locks=[lk for lk in locks if lk.type == "pin" and lk.poi_id not in left_out],
+            locks=[Lock(type="pin", **p) for p in result["solved_pins"]],
             fresh=False)
     except (AttributeError, OverflowError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail="Not saved: the plan can't be read.") from exc
@@ -705,6 +723,8 @@ def _shape(req: _SolveRequest, solved: _SolvePass, warnings: list[str]) -> dict:
         "total_buffer_min": res["total_buffer_min"],   # HYL-92: total reserved travel padding
         "profile": req.profile,   # the solved costing, so /route-geometry matches it
     }
+    if pins := _timed_pins(req.locks):
+        out["solved_pins"] = pins         # a save holds the plan to these (_check_sent_plan)
     if req.base is not None:              # base trips still expose a single "base"
         out["base"] = {"lat": req.base[0], "lon": req.base[1]}
     if warnings:
@@ -1090,6 +1110,10 @@ def _trip_out(t, stops) -> dict:
         "dropped": result.get("dropped", []),
         "locks": t.locks or [],
     }
+    if result.get("solved_pins"):
+        out["solved_pins"] = result["solved_pins"]
+    if warning := _pin_warning(days, t.locks or [], t.num_days):
+        out["warnings"] = [warning]
     if t.mode != "route":                # base trips expose a single base; route trips don't
         out["base"] = {"lat": t.base_lat, "lon": t.base_lon}
     return out
@@ -1543,6 +1567,11 @@ def replan_day(trip_id: int, req: ReplanDayRequest,
         "total_travel_min": sum(d.get("travel_min") or 0 for d in old_days),
         "total_buffer_min": sum(d.get("buffer_min") or 0 for d in old_days),
     }
+    # The tail was solved with this day's pins, some of them perhaps saved since the last plan.
+    now_pinned = {p["poi_id"] for p in result.get("solved_pins", [])}
+    new_result["solved_pins"] = [
+        p for p in _timed_pins([Lock(**lk) for lk in t.locks or []])
+        if p["poi_id"] in now_pinned or p in old_result.get("solved_pins", [])]
     # Skips become exclude locks so a later full reoptimize doesn't resurrect them
     # (new list, not in-place — JSON columns don't detect mutation).
     already = {(lk.get("poi_id"), lk.get("type")) for lk in (t.locks or [])}

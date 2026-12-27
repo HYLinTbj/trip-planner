@@ -321,7 +321,6 @@ def test_saving_a_route_trip_reads_the_hours_of_every_town(db):  # noqa: F811
 
 
 @pytest.mark.parametrize("changes, text", [
-    ({"locks": [Lock(poi_id="bravo", type="pin", day=0, time="12:30")]}, "BRAVO is pinned at 12:30"),
     ({"end": "13:30"}, "CHARLIE ends at 14:00, after the day's end at 13:30"),
     ({"result": {"days": [{"stops": []}, {"stops": [_stop("alpha", 600)]}]}},
      "the trip has only 1 day"),
@@ -334,6 +333,62 @@ def test_saving_a_plan_that_no_longer_fits_the_trip_is_refused(db, changes, text
     trip = _base_trip(db)
     assert text in _refused(lambda: main.update_trip(trip["id"], _save_body(trip, **changes), db))
     assert main.get_trip(trip["id"], db=db) == trip
+
+
+def _pin(pid, time):
+    return Lock(poi_id=pid, type="pin", day=0, time=time)
+
+
+def test_a_new_pin_is_saved_with_a_warning_and_reaches_the_days_replan(db, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(main, "get_matrix_min", _zero_matrix)
+    trip = _base_trip(db)                   # bravo is planned for 11:00
+    assert "warnings" not in trip
+    for _ in range(2):                      # and it stays a warning, not a refusal
+        trip = main.update_trip(trip["id"], _save_body(trip, locks=[_pin("bravo", "12:30")]), db)
+        [warning] = trip["warnings"]
+        assert warning == ("Not in the plan yet: BRAVO is pinned at 12:30, but planned for 11:00. "
+                           "Re-optimize, or replan the day.")
+        assert main.get_trip(trip["id"], db=db)["warnings"] == [warning]
+    trip = main.replan_day(trip["id"], main.ReplanDayRequest(day_index=0, now="08:30"), db=db)
+    assert {s["poi_id"]: s["arrival_hhmm"] for s in trip["days"][0]["stops"]}["bravo"] == "12:30"
+    assert "warnings" not in trip
+    # Now the plan was solved with it, so a plan that misses it is refused.
+    _assert_pin_counts(db, trip)
+
+
+def _assert_pin_counts(db, trip):  # noqa: F811
+    assert main.update_trip(trip["id"], _save_body(trip), db)
+    broken = json.loads(json.dumps(trip))
+    for s in broken["days"][0]["stops"]:        # the whole day 5 minutes late
+        s["arrival"], s["departure"] = s["arrival"] + 5, s["departure"] + 5
+    assert "Bravo is pinned at 12:30, but planned for 12:35" in _refused(
+        lambda: main.update_trip(trip["id"], _save_body(trip, result=broken), db))
+    # Moving the pin makes it a new one again: saved, with a warning.
+    moved = main.update_trip(trip["id"], _save_body(trip, locks=[_pin("bravo", "15:00")]), db)
+    assert "Bravo is pinned at 15:00, but planned for 12:30" in moved["warnings"][0]
+
+
+def test_pins_a_plan_was_solved_with_still_count_on_save(db, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(main, "get_matrix_min", _zero_matrix)
+    trip = _base_trip(db)
+    req = {"days": 1, "base_lat": 39.75, "base_lon": -104.99, "locks": [_pin("bravo", "12:30")]}
+    plan = main.replan(main.ReplanRequest(city="denver", time_limit=1, **req), db)
+    # The page's plan, and a server-side solve of the stored trip, both carry their pins.
+    saved = main.create_trip(main.TripCreate(city="denver", title="T", result=plan, **req), db)
+    assert "warnings" not in saved
+    _assert_pin_counts(db, saved)
+    main.update_trip(trip["id"], _save_body(trip, locks=[_pin("bravo", "12:30")]), db)
+    trip = main.reoptimize_trip(trip["id"], time_limit=1, db=db)
+    assert "warnings" not in trip and trip["solved_pins"]
+
+
+def test_a_finished_or_unreadable_pin_gives_no_warning(db):  # noqa: F811
+    trip = _base_trip(db)
+    main.patch_stop(trip["id"], 0, 1, main.StopStatusPatch(status="done"), db=db)
+    t = store.get_trip(trip["id"], db)
+    t.locks = [_pin("bravo", "12:30").model_dump(), _pin("alpha", "noon").model_dump()]
+    db.commit()
+    assert "warnings" not in main.get_trip(trip["id"], db=db)
 
 
 def test_a_pin_the_day_left_out_does_not_stop_a_save(db):  # noqa: F811

@@ -202,3 +202,22 @@ def test_sticky_bar_counts_and_glows_until_the_next_solve():
       [before, edited, msg, bar()]""")
     assert out == [["Re-optimize", False], ["Re-optimize (2)", True],
                    "⚠ Couldn't fit", ["Re-optimize", False]]
+
+
+def test_saving_shows_the_warning_for_a_pin_the_plan_does_not_follow_yet():
+    saved = {**make_plan(), "id": 7, "title": "T", "status": "draft", "start_date": None, "notes": None}
+
+    def status_after_save(trip):
+        return run_js(f"""(async () => {{
+          let shown;
+          lastPlan = {json.dumps(make_plan())};
+          fetch = async (url) => ({{ ok: true, json: async () =>
+            url.startsWith("/trips?") ? {{ trips: [] }} : {json.dumps(trip)} }});
+          $("status").append = (x) => {{ shown = typeof x === "string" ? x : x.className + ": " + x.textContent; }};
+          await saveCurrent(true);
+          return shown;
+        }})()""")
+
+    assert status_after_save(saved) == "Saved “T”."
+    assert status_after_save({**saved, "warnings": ["Not in the plan yet: Museum <b>."]}) == \
+        "warn: Saved “T”. ⚠ Not in the plan yet: Museum <b>."
