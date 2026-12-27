@@ -5,7 +5,42 @@ build POIs and integer-minute matrices by hand; I/O seams are monkeypatched in t
 individual test modules.
 """
 
+import functools
+
+import pytest
+
+from app import main, solver
+from app.check import Travel, check_plan
 from app.models import POI, Hours
+
+
+def checked(plan_trip):
+    """`plan_trip`, failing the test when the independent checker (HYL-346) rejects a plan
+    the solver calls feasible. The matrices a test hands the solver are its travel times."""
+    @functools.wraps(plan_trip)
+    def plan(pois, matrix_min, day_anchors, day_windows, *args, **kw):
+        res = plan_trip(pois, matrix_min, day_anchors, day_windows, *args, **kw)
+        if res["feasible"]:
+            per_day = [d["matrix_min"] for d in kw.get("day_matrices") or []] \
+                or [matrix_min] * len(day_anchors)
+            first_poi = 1 + max(max(pair) for pair in day_anchors)
+            problems = check_plan(
+                res["days"], day_windows, kw.get("poi_windows") or {},
+                travel=Travel([{"any": m} for m in per_day],
+                              {p.id: first_poi + k for k, p in enumerate(pois)}, day_anchors),
+                stop_buffer_min=kw.get("stop_buffer_min", 0),
+                dwell={p.id: p.dwell_min for p in pois}, locks=kw.get("locks") or [])
+            assert problems == []
+        return res
+    return plan
+
+
+@pytest.fixture(autouse=True)
+def every_plan_is_checked(request, monkeypatch):
+    """Put the checker behind every solve in the suite, direct or through main."""
+    for module in (request.module, main):
+        if getattr(module, "plan_trip", None) is solver.plan_trip:
+            monkeypatch.setattr(module, "plan_trip", checked(solver.plan_trip))
 
 
 def make_poi(

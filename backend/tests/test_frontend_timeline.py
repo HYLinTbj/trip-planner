@@ -129,6 +129,18 @@ def test_retimed_arrival_and_day_end_warning_survive():
     assert "spare before" not in html      # the planned return is known to be off
 
 
+def test_a_stop_retimed_past_closing_says_when_the_place_closes():
+    plan = make_plan()
+    late = {"delta_min": 90, "arrival_retimed_hhmm": "12:30", "violation": "closes"}
+    on_time = {"delta_min": 0, "arrival_retimed_hhmm": "09:20", "violation": None}
+    for closes, text in (({"closes_hhmm": "12:15"}, "⚠ closes 12:15"), ({}, "⚠<")):
+        plan["retiming"] = {"violations": 1, "days": [{
+            "stops": [on_time, {**late, **closes}],
+            "return_delta_min": 0, "return_retimed_hhmm": "12:30", "violation": True}]}
+        html = timeline(plan)
+        assert "→ 12:30" in html and text in html
+
+
 def test_route_day_without_stops_and_free_base_day():
     plan = make_plan([])
     assert "(free day)" in timeline(plan)
@@ -190,3 +202,22 @@ def test_sticky_bar_counts_and_glows_until_the_next_solve():
       [before, edited, msg, bar()]""")
     assert out == [["Re-optimize", False], ["Re-optimize (2)", True],
                    "⚠ Couldn't fit", ["Re-optimize", False]]
+
+
+def test_saving_shows_the_warning_for_a_pin_the_plan_does_not_follow_yet():
+    saved = {**make_plan(), "id": 7, "title": "T", "status": "draft", "start_date": None, "notes": None}
+
+    def status_after_save(trip):
+        return run_js(f"""(async () => {{
+          let shown;
+          lastPlan = {json.dumps(make_plan())};
+          fetch = async (url) => ({{ ok: true, json: async () =>
+            url.startsWith("/trips?") ? {{ trips: [] }} : {json.dumps(trip)} }});
+          $("status").append = (x) => {{ shown = typeof x === "string" ? x : x.className + ": " + x.textContent; }};
+          await saveCurrent(true);
+          return shown;
+        }})()""")
+
+    assert status_after_save(saved) == "Saved “T”."
+    assert status_after_save({**saved, "warnings": ["Not in the plan yet: Museum <b>."]}) == \
+        "warn: Saved “T”. ⚠ Not in the plan yet: Museum <b>."

@@ -133,7 +133,8 @@ def delete_city(slug: str, db: Session) -> bool:
 
 def _add_stops(trip: m.Trip, result: dict, db: Session) -> list[m.TripStop]:
     """Decompose a solved `_run` result into trip_stops rows (snapshotting the POI
-    essentials, so the trip still renders if a library POI is edited/deleted)."""
+    essentials, so the trip still renders if a library POI is edited/deleted). Keeps the
+    plan's done/skipped marks; a fresh solve carries none."""
     rows = []
     for di, day in enumerate(result.get("days", [])):
         for si, s in enumerate(day.get("stops", [])):
@@ -145,6 +146,7 @@ def _add_stops(trip: m.Trip, result: dict, db: Session) -> list[m.TripStop]:
                 arrival_min=int(s.get("arrival", 0)),
                 departure_min=int(s.get("departure", 0)),
                 travel_in_min=int(s.get("travel_in", 0)),
+                status=s["status"] if s.get("status") in ("done", "skipped") else "planned",
             ))
             db.add(rows[-1])
     return rows

@@ -248,7 +248,9 @@ def test_replan_day_validation_422s(db):
 
 def test_replan_day_infeasible_leaves_trip_unchanged(db, monkeypatch):
     # bravo pinned at 18:30 can't fit (dwell 60, day ends 19:00) -> graceful 422
-    tid = _base_trip(db, locks=[Lock(poi_id="bravo", type="pin", day=0, time="18:30")])["id"]
+    tid = _base_trip(db)["id"]
+    store.get_trip(tid, db).locks = [{"poi_id": "bravo", "type": "pin", "day": 0, "time": "18:30"}]
+    db.commit()
     monkeypatch.setattr(main, "get_matrix_min", _zero_matrix)
     with pytest.raises(main.HTTPException) as e:
         main.replan_day(tid, main.ReplanDayRequest(day_index=0, now="12:00"), db=db)
