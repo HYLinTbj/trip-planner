@@ -20,10 +20,14 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 // The status line sits in the rail; the sticky bar under the itinerary repeats it, so a
 // solve error is visible next to the button that caused it (HYL-338).
-const setStatus = (t, warn) => ["status", "reopt-msg"].forEach((id) => {
-  $(id).textContent = "";
-  $(id).append(warn ? Object.assign(document.createElement("span"), { className: "warn", textContent: t }) : t);
-});
+let shownStatus = ["", false];   // the [text, warn] on the status lines now
+const setStatus = (t, warn = false) => {
+  shownStatus = [t, warn];
+  ["status", "reopt-msg"].forEach((id) => {
+    $(id).textContent = "";
+    $(id).append(warn ? Object.assign(document.createElement("span"), { className: "warn", textContent: t }) : t);
+  });
+};
 
 // The map is reference, not the star — collapse it so the itinerary gets the width.
 // Leaflet must re-measure after the grid column resizes, hence invalidateSize().
@@ -349,6 +353,8 @@ window.pinStop = (id, day) => {
 // its stops may be closed on the new ones.
 const datesChanged = () => !!lastPlan && lastPlan.solved_start_date !== (val("trip-date") || null);
 
+let pendingStatus = null;   // { shown, before }: the last pending message and the one it replaced
+
 // Both Re-optimize buttons (rail + sticky bar) carry the count; the bar glows while n > 0.
 // A changed start date counts as one edit. `note` is added to the message.
 function updatePending(note = "") {
@@ -359,7 +365,13 @@ function updatePending(note = "") {
     $(id).textContent = n > 0 ? `Re-optimize (${n})` : "Re-optimize";
   });
   $("pending-bar").classList.toggle("pending", n > 0);
-  if (n > 0) setStatus(`${n} pending edit${n > 1 ? "s" : ""}${moved ? " (new start date)" : ""} — click Re-optimize${note}`, true);
+  // Once nothing is pending, the message it replaced comes back. Any other message stays.
+  const showsPending = !!pendingStatus && shownStatus === pendingStatus.shown;
+  if (n > 0) {
+    const before = showsPending ? pendingStatus.before : shownStatus;
+    setStatus(`${n} pending edit${n > 1 ? "s" : ""}${moved ? " (new start date)" : ""} — click Re-optimize${note}`, true);
+    pendingStatus = { shown: shownStatus, before };
+  } else if (showsPending) setStatus(...pendingStatus.before);
 }
 
 function render(p) {

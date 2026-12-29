@@ -334,3 +334,22 @@ def test_a_late_date_answer_does_not_bring_the_old_trip_back():
       release(); await settle();
       return [currentTrip, $("trip-date").value, bar()];""")
     assert out == [None, "2027-03-02", ["Re-optimize", False]]
+
+
+def test_undoing_the_last_edit_brings_the_earlier_message_back():
+    out = in_page("""
+      const msgs = () => ["reopt-msg", "status"].map((id) => $(id).textContent);
+      await loadTrip(7);
+      const summary = msgs();
+      setDate("2027-03-02"); await settle();
+      const moved = msgs();
+      setDate("2027-03-01"); await settle();
+      const back = msgs();
+      toggleLock("museum", 0); toggleLock("garden", 0); toggleLock("museum", 0);
+      touched.clear(); updatePending();
+      const cleared = msgs();
+      setDate("2027-03-02"); setStatus("⚠ Couldn't fit", true); setDate("2027-03-01");
+      return [summary, moved, back, cleared, msgs(), bar()];""")
+    summary = ["2 stops · 60m walking (+5m buffer) · 0 dropped"] * 2
+    assert out == [summary, ["1 pending edit (new start date) — click Re-optimize"] * 2, summary,
+                   summary, ["⚠ Couldn't fit"] * 2, ["Re-optimize", False]]
