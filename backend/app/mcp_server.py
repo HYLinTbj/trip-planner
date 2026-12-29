@@ -10,6 +10,8 @@ engine the web app uses. Same grounding, different front door.
 Run over stdio:   python -m app.mcp_server      (from the backend/ directory)
 """
 
+from datetime import date
+
 from mcp.server.fastmcp import FastMCP
 
 from . import geocode, main, places, store
@@ -112,7 +114,7 @@ def plan_trip(days: int = 2, start: str = "09:00", end: str = "19:00",
               day_windows: list[dict] | None = None,
               day_modes: list[str] | None = None,
               travel_buffer_pct: int = 0, travel_buffer_min: int = 0,
-              stop_buffer_min: int = 0) -> dict:
+              stop_buffer_min: int = 0, start_date: str | None = None) -> dict:
     """Build a feasibility-checked itinerary over the library (respecting opening
     hours, dwell time, and real travel time). `profile` is one of
     foot | car | bicycle | transit | mixed (mixed = each leg takes the faster of walking
@@ -125,6 +127,8 @@ def plan_trip(days: int = 2, start: str = "09:00", end: str = "19:00",
     e.g. ["car", "transit"] for a driving day-trip then a transit day; omit for the same
     mode every day. HYL-72 contingency buffers (all default 0, reserve real time):
     `travel_buffer_pct`/`travel_buffer_min` pad every leg; `stop_buffer_min` pads each stop.
+    Pass `start_date` (YYYY-MM-DD, day 1) whenever the user's dates are known: each day then
+    uses the real opening hours of its date; without it, places use their most common day.
     Returns days→stops (with arrival/departure times) plus dropped POIs;
     check `feasible`/`reason` for infeasible locks."""
     lock_objs = [Lock(**lk) for lk in (locks or [])]
@@ -140,7 +144,9 @@ def plan_trip(days: int = 2, start: str = "09:00", end: str = "19:00",
             return main._run(city, db, days, start, end, base_lat, base_lon,
                              balance, 3, profile, lock_objs, win,
                              (travel_buffer_pct, travel_buffer_min, stop_buffer_min),
-                             main._day_modes(day_modes, days))
+                             main._day_modes(day_modes, days),
+                             main._trip_dates(
+                                 date.fromisoformat(start_date) if start_date else None, days))
     except Exception as exc:  # routing engine unreachable, bad lock, etc.
         return {"error": str(exc)}
 
@@ -152,7 +158,7 @@ def plan_route(day_anchors: list[dict], poi_refs: list[dict] | None = None,
                day_windows: list[dict] | None = None,
                day_modes: list[str] | None = None,
                travel_buffer_pct: int = 0, travel_buffer_min: int = 0,
-               stop_buffer_min: int = 0) -> dict:
+               stop_buffer_min: int = 0, start_date: str | None = None) -> dict:
     """Plan a multi-leg trip (HYL-68): each day has its OWN start and end location, and the
     solver picks the best POIs for each leg — for road trips / changing hotels / airport
     starts, no single base. GROUND anchors first (coords from search_places or create_place;
@@ -162,7 +168,9 @@ def plan_route(day_anchors: list[dict], poi_refs: list[dict] | None = None,
     end) + dropped POIs, each POI carrying a city-qualified id ("city:id") since the pool
     spans towns — use that id (as returned) in any `locks` you pass. `day_modes` (HYL-74):
     one profile per day (foot|car|bicycle|transit|mixed), e.g. drive the transfer day and
-    ride transit the city day; omit for the same mode every day. Errors if the route
+    ride transit the city day; omit for the same mode every day. Pass `start_date`
+    (YYYY-MM-DD, day 1) whenever the user's dates are known, so each day uses the real
+    opening hours of its date. Errors if the route
     crosses regions (one regional engine can't route it yet) — keep anchors within one
     region (a US census region, or Canada) for now."""
     try:
@@ -174,7 +182,7 @@ def plan_route(day_anchors: list[dict], poi_refs: list[dict] | None = None,
             day_windows=[main.DayWindow(**w) for w in (day_windows or [])],
             day_modes=day_modes,
             travel_buffer_pct=travel_buffer_pct, travel_buffer_min=travel_buffer_min,
-            stop_buffer_min=stop_buffer_min,
+            stop_buffer_min=stop_buffer_min, start_date=start_date or None,
         )
         with SessionLocal() as db:
             return main.plan_route(req, db)
