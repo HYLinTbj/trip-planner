@@ -350,8 +350,8 @@ window.pinStop = (id, day) => {
 const datesChanged = () => !!lastPlan && lastPlan.solved_start_date !== (val("trip-date") || null);
 
 // Both Re-optimize buttons (rail + sticky bar) carry the count; the bar glows while n > 0.
-// A changed start date counts as one edit.
-function updatePending() {
+// A changed start date counts as one edit. `note` is added to the message.
+function updatePending(note = "") {
   const moved = datesChanged();
   const n = touched.size + (moved ? 1 : 0);
   ["reopt", "reopt-bar"].forEach((id) => {
@@ -359,7 +359,7 @@ function updatePending() {
     $(id).textContent = n > 0 ? `Re-optimize (${n})` : "Re-optimize";
   });
   $("pending-bar").classList.toggle("pending", n > 0);
-  if (n > 0) setStatus(`${n} pending edit${n > 1 ? "s" : ""}${moved ? " (new start date)" : ""} — click Re-optimize`, true);
+  if (n > 0) setStatus(`${n} pending edit${n > 1 ? "s" : ""}${moved ? " (new start date)" : ""} — click Re-optimize${note}`, true);
 }
 
 function render(p) {
@@ -441,7 +441,7 @@ function render(p) {
   const warn = p.warnings && p.warnings.length ? ` · ⚠ ${p.warnings.join(" · ")}` : "";
   setStatus(`${stops} stops · ${p.total_travel_min}m ${modeWords(p.profile).gerund}${buf}${risk}${warn} · ${p.dropped.length} dropped`);
   touched.clear();
-  updatePending();
+  updatePending(warn);
   drawPool();
   // Every plan change flows through here, so this is the one place that keeps the Today
   // panel honest: a local Re-optimize renders an unsaved plan (no id) and the panel must
@@ -1308,7 +1308,7 @@ window.deleteTrip = async (id) => {
   if (!confirm("Delete this saved trip?")) return;
   const res = await fetch(`/trips/${id}`, { method: "DELETE" });
   if (res.ok) {
-    if (currentTrip && currentTrip.id === id) { currentTrip = null; renderTripHeader(); }
+    if (currentTrip && currentTrip.id === id) { currentTrip = null; renderTripHeader(); updatePending(); }
     loadTrips(); setStatus("Trip deleted.");
   }
 };
@@ -1491,12 +1491,16 @@ window.replanFromHere = async () => {
 // For an unsaved draft the header inputs just seed the next Save.
 async function patchTrip(fields) {
   if (!currentTrip) return;
+  const id = currentTrip.id;
   try {
-    const res = await fetch(`/trips/${currentTrip.id}`, {
+    const res = await fetch(`/trips/${id}`, {
       method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(fields),
     });
     if (!res.ok) return;
     const t = await res.json();
+    // Plan (fresh) or another trip may have replaced this one meanwhile. Bringing it back
+    // would make the next Save overwrite it with the plan now on screen.
+    if (!currentTrip || currentTrip.id !== id) { loadTrips(); return; }
     currentTrip = { id: t.id, title: t.title, status: t.status, start_date: t.start_date, notes: t.notes };
     renderTripHeader();     // keep the .ics link in step with the date
     loadTrips();

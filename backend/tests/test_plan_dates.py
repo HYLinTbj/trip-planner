@@ -80,7 +80,7 @@ def test_a_plan_made_with_the_trips_dates_can_be_saved_with_them(db, trip):  # n
 
 def test_a_trip_remembers_the_date_its_plan_was_made_for(db, trip):  # noqa: F811
     tid = trip["id"]
-    assert trip["solved_start_date"] is None
+    assert main.reoptimize_trip(tid, time_limit=1, db=db)["solved_start_date"] is None
     # Moving the trip leaves the plan as it was, and that still shows after a reload.
     main.patch_trip(tid, main.TripPatch(start_date=MONDAY), db=db)
     moved = main.get_trip(tid, db=db)
@@ -89,9 +89,19 @@ def test_a_trip_remembers_the_date_its_plan_was_made_for(db, trip):  # noqa: F81
     replanned = main.replan_day(tid, main.ReplanDayRequest(day_index=0, now="08:30"), db=db)
     assert replanned["solved_start_date"] is None
     assert main.reoptimize_trip(tid, time_limit=1, db=db)["solved_start_date"] == MONDAY
-    # A save holds the plan to the trip's dates, so it counts for those, whatever was sent.
+    # Saving it on another day keeps that too: bravo, left out on Monday, still is.
     body = _save_body(main.get_trip(tid, db=db), start_date=date(2027, 3, 2))
-    assert main.update_trip(tid, body, db)["solved_start_date"] == TUESDAY
+    saved = main.update_trip(tid, body, db)
+    assert (saved["start_date"], saved["solved_start_date"]) == (TUESDAY, MONDAY)
+    assert [d["poi_id"] for d in saved["dropped"]] == ["bravo"]
+    assert "bravo" in _day_of(main.reoptimize_trip(tid, time_limit=1, db=db))
+
+
+@pytest.mark.parametrize("made_for", ["soon", 7, [MONDAY]])
+def test_an_unreadable_plan_date_is_not_saved(db, trip, made_for):  # noqa: F811
+    body = _save_body({**trip, "solved_start_date": made_for})
+    with pytest.raises(main.HTTPException, match="the plan can't be read"):
+        main.update_trip(trip["id"], body, db)
 
 
 def test_a_trip_saved_before_plans_carried_their_date_still_loads(db, trip):  # noqa: F811
@@ -100,4 +110,4 @@ def test_a_trip_saved_before_plans_carried_their_date_still_loads(db, trip):  # 
     db.commit()
     old = main.get_trip(trip["id"], db=db)
     assert "solved_start_date" not in old
-    assert main.update_trip(trip["id"], _save_body(old), db)["solved_start_date"] is None
+    assert "solved_start_date" not in main.update_trip(trip["id"], _save_body(old), db)

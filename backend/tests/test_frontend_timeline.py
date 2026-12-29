@@ -304,3 +304,33 @@ def test_setting_the_date_back_clears_the_request_and_edits_add_up():
 def test_a_trip_moved_before_this_visit_still_asks_for_a_reoptimize():
     trip = saved_trip(start_date="2027-03-03", solved_start_date="2027-03-01")
     assert in_page("await loadTrip(7); return bar();", trip) == ["Re-optimize (1)", True]
+
+
+def test_a_moved_trip_still_shows_its_own_warning():
+    trip = saved_trip(solved_start_date="2027-02-28", warnings=["Not in the plan yet: Museum."])
+    assert in_page("await loadTrip(7); return $('reopt-msg').textContent;", trip) == \
+        "1 pending edit (new start date) — click Re-optimize · ⚠ Not in the plan yet: Museum."
+
+
+def test_deleting_the_loaded_trip_flags_the_plan_left_on_screen():
+    out = in_page("""
+      confirm = () => true;
+      await loadTrip(7); await deleteTrip(7);
+      return [$("trip-date").value, bar()];""")
+    assert out == ["", ["Re-optimize (1)", True]]
+
+
+def test_a_late_date_answer_does_not_bring_the_old_trip_back():
+    # Change the date, then Plan (fresh) at once: the next Save must make a new trip.
+    out = in_page("""
+      await loadTrip(7);
+      const quick = fetch; let release;
+      fetch = async (url, opts) => {
+        if (opts && opts.method === "PATCH") await new Promise((r) => { release = r; });
+        return quick(url, opts);
+      };
+      setDate("2027-03-02");
+      $("go").handlers.click({}); await settle();
+      release(); await settle();
+      return [currentTrip, $("trip-date").value, bar()];""")
+    assert out == [None, "2027-03-02", ["Re-optimize", False]]

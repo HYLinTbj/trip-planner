@@ -643,8 +643,10 @@ def _check_sent_plan(result: dict, city: str, db: Session, pois, anchors, day_wi
     try:
         result = _marks_that_hold(result, same_trip, dates)
         result["solved_pins"] = [p for p in pins if p in (result.get("solved_pins") or [])]
-        # Stored only if the plan passes the check below, which holds it to these dates.
-        result["solved_start_date"] = dates[0].isoformat() if dates else None
+        # Kept as sent, even when the trip has moved: the check below holds the stops to the
+        # new dates, but places left out for the old ones still need a re-optimize.
+        if result.get("solved_start_date") is not None:
+            date.fromisoformat(result["solved_start_date"])
         days = _plan_times(result["days"])
         # A route plan can hold a place that has since left the trip's pool: it has hours too.
         others = {s["poi_id"] for d in days for s in d["stops"] if s["poi_id"]} - set(req.by_id)
