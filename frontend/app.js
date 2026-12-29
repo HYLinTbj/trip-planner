@@ -260,6 +260,7 @@ function planRequest(useLocks) {
   const common = {
     start: val("start"), end: val("end"), balance: +val("balance"),
     profile: val("profile"), time_limit: 1, locks: useLocks ? Object.values(locks) : [],
+    start_date: val("trip-date") || null,   // opening hours follow the trip's real dates
     ...(dw ? { day_windows: dw } : {}),
     ...(dm ? { day_modes: dm } : {}),
     ...buffersPayload(),
@@ -302,8 +303,13 @@ async function request(useLocks) {
   }
 }
 
-// A fresh plan is a new unsaved draft (it discards the loaded trip + its locks).
-const freshPlan = () => { locks = {}; touched.clear(); currentTrip = null; renderTripHeader(); updateTodayMode(); request(false); };  // "Plan (fresh)"
+// A fresh plan is a new unsaved draft (it discards the loaded trip + its locks). "Plan (fresh)"
+// keeps the date in the date box; a new trip or another place starts undated.
+const freshPlan = (startDate = "") => {
+  locks = {}; touched.clear(); currentTrip = null;
+  renderTripHeader(); $("trip-date").value = startDate;
+  updateTodayMode(); request(false);
+};
 const reoptimize = () => request(true);                                    // "Re-optimize"
 
 // --- edits: stage locally, badge, and mark pending — NO solve ---
@@ -339,19 +345,28 @@ window.pinStop = (id, day) => {
   onEdit(id);
 };
 
+// True while the plan on screen was worked out for other dates than the date box shows, so
+// its stops may be closed on the new ones.
+const datesChanged = () => !!lastPlan && lastPlan.solved_start_date !== (val("trip-date") || null);
+
 // Both Re-optimize buttons (rail + sticky bar) carry the count; the bar glows while n > 0.
+// A changed start date counts as one edit.
 function updatePending() {
-  const n = touched.size;
+  const moved = datesChanged();
+  const n = touched.size + (moved ? 1 : 0);
   ["reopt", "reopt-bar"].forEach((id) => {
     $(id).classList.toggle("pending", n > 0);
     $(id).textContent = n > 0 ? `Re-optimize (${n})` : "Re-optimize";
   });
   $("pending-bar").classList.toggle("pending", n > 0);
-  if (n > 0) setStatus(`${n} pending edit${n > 1 ? "s" : ""} — click Re-optimize`, true);
+  if (n > 0) setStatus(`${n} pending edit${n > 1 ? "s" : ""}${moved ? " (new start date)" : ""} — click Re-optimize`, true);
 }
 
 function render(p) {
   if (p !== lastPlan) lastGeometry = null;   // a freshly solved/loaded plan invalidates cached geometry
+  // Trips saved before plans carried their date: assume the date the trip was first shown with.
+  if (p.solved_start_date === undefined)
+    p.solved_start_date = (p.id && lastPlan && lastPlan.id === p.id ? lastPlan.solved_start_date : p.start_date) || null;
   lastPlan = p;
   layer.clearLayers();
   const bounds = [];
@@ -923,7 +938,7 @@ function clearCandidates() {
   $("candidates").innerHTML = "";
 }
 
-$("go").addEventListener("click", freshPlan);
+$("go").addEventListener("click", () => freshPlan(val("trip-date")));
 $("reopt").addEventListener("click", reoptimize);
 $("reopt-bar").addEventListener("click", reoptimize);
 $("suggest").addEventListener("click", runSuggest);
@@ -1486,6 +1501,7 @@ async function patchTrip(fields) {
     renderTripHeader();     // keep the .ics link in step with the date
     loadTrips();
     updateTodayMode();      // a date/status change can start or end "today"
+    updatePending();        // the header now shows the stored date
   } catch (e) { /* non-fatal */ }
 }
 
@@ -1493,7 +1509,10 @@ $("trip-save").addEventListener("click", () => saveCurrent(false));
 $("trip-saveas").addEventListener("click", () => saveCurrent(true));
 $("trip-new").addEventListener("click", () => freshPlan());     // fresh plan == new draft
 $("trip-status").addEventListener("change", () => patchTrip({ status: $("trip-status").value }));
-$("trip-date").addEventListener("change", () => patchTrip({ start_date: $("trip-date").value || null }));
+$("trip-date").addEventListener("change", () => {
+  updatePending();          // the plan on screen is for the old dates
+  patchTrip({ start_date: $("trip-date").value || null });
+});
 $("trip-title").addEventListener("change", () => { if (currentTrip) patchTrip({ title: $("trip-title").value.trim() || currentTrip.title }); });
 
 // Bootstrap: load the places into the picker, default to the served city, THEN plan.
