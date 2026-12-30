@@ -643,6 +643,10 @@ def _check_sent_plan(result: dict, city: str, db: Session, pois, anchors, day_wi
     try:
         result = _marks_that_hold(result, same_trip, dates)
         result["solved_pins"] = [p for p in pins if p in (result.get("solved_pins") or [])]
+        # Kept as sent, even when the trip has moved: the check below holds the stops to the
+        # new dates, but places left out for the old ones still need a re-optimize.
+        if result.get("solved_start_date") is not None:
+            date.fromisoformat(result["solved_start_date"])
         days = _plan_times(result["days"])
         # A route plan can hold a place that has since left the trip's pool: it has hours too.
         others = {s["poi_id"] for d in days for s in d["stops"] if s["poi_id"]} - set(req.by_id)
@@ -722,6 +726,9 @@ def _shape(req: _SolveRequest, solved: _SolvePass, warnings: list[str]) -> dict:
         "total_travel_min": res["total_travel_min"],
         "total_buffer_min": res["total_buffer_min"],   # HYL-92: total reserved travel padding
         "profile": req.profile,   # the solved costing, so /route-geometry matches it
+        # The start date these opening hours belong to (None = undated). The page compares it
+        # with the trip's date to tell when the plan needs a re-optimize.
+        "solved_start_date": req.dates[0].isoformat() if req.dates else None,
     }
     if pins := _timed_pins(req.locks):
         out["solved_pins"] = pins         # a save holds the plan to these (_check_sent_plan)
@@ -800,6 +807,7 @@ class ReplanRequest(BaseModel):
     time_limit: int = 3
     profile: str | None = None
     locks: list[Lock] = []
+    start_date: date | None = None      # day i = start_date + i; None = undated
     day_windows: list[DayWindow] = []   # HYL-69: per-day overrides; empty = uniform start/end
     day_modes: list[str] | None = None  # HYL-74: per-day profiles; empty/None = `profile` everywhere
     # HYL-72 contingency buffers (all default to no-op): pad every leg by a % and/or a flat
@@ -816,7 +824,7 @@ def replan(req: ReplanRequest, db: Session = Depends(get_session)) -> dict:
     buffers = (req.travel_buffer_pct, req.travel_buffer_min, req.stop_buffer_min)
     return _run(req.city, db, req.days, req.start, req.end, req.base_lat, req.base_lon,
                 req.balance, req.time_limit, req.profile, req.locks, win, buffers,
-                _day_modes(req.day_modes, req.days))
+                _day_modes(req.day_modes, req.days), _trip_dates(req.start_date, req.days))
 
 
 class POIRef(BaseModel):
@@ -837,6 +845,7 @@ class RoutePlanRequest(BaseModel):
     time_limit: int = 3
     profile: str | None = None
     locks: list[Lock] = []
+    start_date: date | None = None      # day i = start_date + i; None = undated
     day_windows: list[DayWindow] = []   # HYL-69: per-day overrides; empty = uniform start/end
     day_modes: list[str] | None = None  # HYL-74: per-day profiles; empty/None = `profile` everywhere
     # HYL-72 contingency buffers (all default to no-op); see ReplanRequest.
@@ -858,7 +867,8 @@ def plan_route(req: RoutePlanRequest, db: Session = Depends(get_session)) -> dic
     buffers = (req.travel_buffer_pct, req.travel_buffer_min, req.stop_buffer_min)
     return _run_route(pois, anchors, req.start, req.end, req.balance, req.time_limit,
                       req.profile, req.locks, win, buffers,
-                      _day_modes(req.day_modes, len(req.day_anchors)))
+                      _day_modes(req.day_modes, len(req.day_anchors)),
+                      _trip_dates(req.start_date, len(req.day_anchors)))
 
 
 class RouteGeometryRequest(BaseModel):
@@ -1112,6 +1122,8 @@ def _trip_out(t, stops) -> dict:
     }
     if result.get("solved_pins"):
         out["solved_pins"] = result["solved_pins"]
+    if "solved_start_date" in result:    # absent on trips saved before plans carried it
+        out["solved_start_date"] = result["solved_start_date"]
     if warning := _pin_warning(days, t.locks or [], t.num_days):
         out["warnings"] = [warning]
     if t.mode != "route":                # base trips expose a single base; route trips don't

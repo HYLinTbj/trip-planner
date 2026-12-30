@@ -221,3 +221,135 @@ def test_saving_shows_the_warning_for_a_pin_the_plan_does_not_follow_yet():
     assert status_after_save(saved) == "Saved “T”."
     assert status_after_save({**saved, "warnings": ["Not in the plan yet: Museum <b>."]}) == \
         "warn: Saved “T”. ⚠ Not in the plan yet: Museum <b>."
+
+
+# --- the trip's start date (HYL-436) ---------------------------------------------
+
+DATES = """
+const bar = () => [$("reopt-bar").textContent, $("pending-bar").classList.contains("pending")];
+const setDate = (d) => { $("trip-date").value = d; $("trip-date").handlers.change({}); };
+const sent = [];
+const answer = (reply) => { fetch = async (url, opts) => {
+  if (opts && opts.method === "POST") sent.push([url, JSON.parse(opts.body).start_date]);
+  return { ok: true, json: async () => reply(url, opts) };
+}; };
+const settle = async () => { for (let i = 0; i < 20; i++) await null; };
+"""
+
+
+def saved_trip(**extra):
+    plan = make_plan()
+    return {**plan, "id": 7, "title": "T", "status": "draft", "notes": None, "mode": "base",
+            "num_days": 1, "balance": 5, "locks": [], "start_date": "2027-03-01", **extra}
+
+
+def in_page(body, trip=None):
+    """Run `body` with saved trip 7 on the server, which also stores a changed date."""
+    return run_js(DATES + f"""(async () => {{
+      await settle();
+      const trip = {json.dumps(trip or saved_trip(solved_start_date="2027-03-01"))};
+      answer((url, opts) => {{
+        if (url.startsWith("/trips?")) return {{ trips: [] }};
+        if (opts && opts.method === "PATCH") Object.assign(trip, JSON.parse(opts.body));
+        return url.startsWith("/trips/") ? JSON.parse(JSON.stringify(trip))
+          : {{ ...{json.dumps(make_plan())}, feasible: true, solved_start_date: JSON.parse(opts.body).start_date }};
+      }});
+      {body}
+    }})()""")
+
+
+@pytest.mark.parametrize("route, url", [("false", "/replan"), ("true", "/plan-route")])
+def test_plan_and_reoptimize_send_the_date_in_the_date_box(route, url):
+    out = in_page(f"""
+      routeMode = {route};
+      if (routeMode) waypoints = [{{ name: "A", lat: 1, lon: 2 }}, {{ name: "B", lat: 1, lon: 3 }}];
+      $("trip-date").value = "2027-03-01";
+      $("go").handlers.click({{}}); await settle();
+      $("reopt").handlers.click({{}}); await settle();
+      const kept = $("trip-date").value;
+      $("trip-new").handlers.click({{}}); await settle();     // a new trip starts undated
+      return [sent, kept, $("trip-date").value, bar()];""")
+    assert out == [[[url, "2027-03-01"], [url, "2027-03-01"], [url, None]],
+                   "2027-03-01", "", ["Re-optimize", False]]
+
+
+@pytest.mark.parametrize("known", [True, False])     # False: saved before plans carried their date
+def test_changing_a_loaded_trips_date_asks_for_a_reoptimize(known):
+    out = in_page("""
+      const seen = [];
+      const see = () => seen.push(bar());
+      await loadTrip(7); see();
+      setDate("2027-03-02"); see();
+      await settle(); see();                                   // stored, still pending
+      await setStopStatus(0, 0, "done"); see();                // and after a done mark
+      await loadTrip(7); see();                                // and when loaded again
+      $("reopt-bar").handlers.click({}); await settle(); see();
+      return [seen, sent];""",
+                  saved_trip(**({"solved_start_date": "2027-03-01"} if known else {})))
+    asks, calm = ["Re-optimize (1)", True], ["Re-optimize", False]
+    assert out == [[calm, asks, asks, asks, asks, calm], [["/replan", "2027-03-02"]]]
+
+
+def test_setting_the_date_back_clears_the_request_and_edits_add_up():
+    out = in_page("""
+      await loadTrip(7);
+      setDate(""); toggleLock("museum", 0); const both = bar();
+      const msg = $("reopt-msg").textContent;
+      setDate("2027-03-01"); await settle();
+      return [both, msg, bar()];""")
+    assert out == [["Re-optimize (2)", True],
+                   "2 pending edits (new start date) — click Re-optimize", ["Re-optimize (1)", True]]
+
+
+def test_a_trip_moved_before_this_visit_still_asks_for_a_reoptimize():
+    trip = saved_trip(start_date="2027-03-03", solved_start_date="2027-03-01")
+    assert in_page("await loadTrip(7); return bar();", trip) == ["Re-optimize (1)", True]
+
+
+def test_a_moved_trip_still_shows_its_own_warning():
+    trip = saved_trip(solved_start_date="2027-02-28", warnings=["Not in the plan yet: Museum."])
+    assert in_page("await loadTrip(7); return $('reopt-msg').textContent;", trip) == \
+        "1 pending edit (new start date) — click Re-optimize · ⚠ Not in the plan yet: Museum."
+
+
+def test_deleting_the_loaded_trip_flags_the_plan_left_on_screen():
+    out = in_page("""
+      confirm = () => true;
+      await loadTrip(7); await deleteTrip(7);
+      return [$("trip-date").value, bar()];""")
+    assert out == ["", ["Re-optimize (1)", True]]
+
+
+def test_a_late_date_answer_does_not_bring_the_old_trip_back():
+    # Change the date, then Plan (fresh) at once: the next Save must make a new trip.
+    out = in_page("""
+      await loadTrip(7);
+      const quick = fetch; let release;
+      fetch = async (url, opts) => {
+        if (opts && opts.method === "PATCH") await new Promise((r) => { release = r; });
+        return quick(url, opts);
+      };
+      setDate("2027-03-02");
+      $("go").handlers.click({}); await settle();
+      release(); await settle();
+      return [currentTrip, $("trip-date").value, bar()];""")
+    assert out == [None, "2027-03-02", ["Re-optimize", False]]
+
+
+def test_undoing_the_last_edit_brings_the_earlier_message_back():
+    out = in_page("""
+      const msgs = () => ["reopt-msg", "status"].map((id) => $(id).textContent);
+      await loadTrip(7);
+      const summary = msgs();
+      setDate("2027-03-02"); await settle();
+      const moved = msgs();
+      setDate("2027-03-01"); await settle();
+      const back = msgs();
+      toggleLock("museum", 0); toggleLock("garden", 0); toggleLock("museum", 0);
+      touched.clear(); updatePending();
+      const cleared = msgs();
+      setDate("2027-03-02"); setStatus("⚠ Couldn't fit", true); setDate("2027-03-01");
+      return [summary, moved, back, cleared, msgs(), bar()];""")
+    summary = ["2 stops · 60m walking (+5m buffer) · 0 dropped"] * 2
+    assert out == [summary, ["1 pending edit (new start date) — click Re-optimize"] * 2, summary,
+                   summary, ["⚠ Couldn't fit"] * 2, ["Re-optimize", False]]
