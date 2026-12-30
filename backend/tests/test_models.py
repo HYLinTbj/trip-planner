@@ -20,8 +20,6 @@ OSM = {"hours_rule": "Tu-Su 10:00-17:00", "hours_source": "osm", "osm_ref": "W12
 @pytest.mark.parametrize("fields, stored", [
     ({}, (None, None)),
     ({"open": "09:00", "close": "17:00"}, ("Mo-Su 09:00-17:00", "manual")),
-    ({"open": "09:00"}, (None, None)),
-    ({"close": "17:00"}, (None, None)),
     ({"open": "", "close": ""}, (None, None)),
     ({"hours_rule": " Tu-Su  10:00-17:00 "}, ("Tu-Su 10:00-17:00", "manual")),
     (OSM, ("Tu-Su 10:00-17:00", "osm")),
@@ -41,6 +39,8 @@ def test_hours_of_a_new_place(fields, stored):
     ({"open": "nine", "close": "17:00"}, "times like 09:00"),
     ({"open": "09:00", "close": "09:00"}, "24/7"),
     ({"open": "09:00", "close": "17:00", "hours_rule": "24/7"}, "not both"),
+    ({"open": "09:00"}, "both Opens and Closes"),
+    ({**OSM, "close": "17:00"}, "both Opens and Closes"),       # not OSM's hours instead
     ({"osm_ref": "W1,W2"}, "osm_ref"),
 ])
 def test_typed_hours_that_make_no_sense_are_refused(fields, message):

@@ -233,6 +233,24 @@ def test_refresh_finds_places_without_an_osm_id_by_name(denver, osm):
     assert osm.calls("search")[0]["bounded"] == 1
 
 
+@pytest.mark.parametrize("name, on_osm, other_names", [
+    ("Kinkaku-ji (Golden Pavilion)", "鹿苑寺", {"name": "鹿苑寺", "name:en": "Kinkaku-ji"}),
+    ("Cafe Central", "Café Central", {}),
+])
+def test_names_match_in_any_language_and_without_accents(denver, monkeypatch, name, on_osm, other_names):
+    add(denver, name)
+    asked = []
+
+    def get(url, params, **kw):
+        asked.append(params)
+        return httpx.Response(200, json=[record(on_osm, 5, "24/7", namedetails=other_names)],
+                              request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(geocode.httpx, "get", get)
+    assert names(refresh(denver)["changed"]) == [(name, None, "24/7")]
+    assert asked[0]["namedetails"] == 1 and "(" not in asked[0]["q"]
+
+
 def test_a_place_named_like_its_city_matches_nothing(denver, osm):
     add(denver, "Denver")
     osm.records = [record("Denver", 7, "24/7")]
@@ -245,7 +263,7 @@ def test_repeated_refreshes_reach_every_place(denver, osm):
     first = refresh(denver)
     assert (first["checked"], first["not_checked"]) == (osm_hours.FIND_MAX, 3)
     asked = len(osm.calls("search"))
-    refresh(denver)
+    assert refresh(denver)["not_checked"] == 0
     assert {p["q"] for p in osm.calls("search")[asked:]} >= {f"Place{i:02}" for i in range(10, 13)}
 
 
@@ -272,7 +290,8 @@ def test_hours_that_changed_during_a_refresh_are_left_alone(denver, osm, monkeyp
         return lookup(refs)
 
     monkeypatch.setattr(geocode, "lookup", slow_lookup)
-    assert refresh(denver)["changed"] == []
+    out = refresh(denver)
+    assert (out["changed"], sorted(out["skipped"])) == ([], ["Museum", "Zoo"])
     assert hours_of(denver, "museum") == (NOT_MONDAYS, "manual")
 
 

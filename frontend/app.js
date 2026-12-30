@@ -941,6 +941,7 @@ function renderHoursReport() {
       `${esc(c.name)}${osmName(c)}: yours ${hoursText(c.was)}, theirs ${hoursText(c.now)}
        <button class="linkbtn" type="button" data-use="${i}">use theirs</button>`)) +
     part("No longer on OpenStreetMap, last hours kept", r.kept.map((c) => `${esc(c.name)}: ${hoursText(c.was)}`)) +
+    part("Edited during the refresh, left alone", r.skipped.map(esc)) +
     part("Hours still unknown", r.no_hours.map(esc)) +
     part("Not found on OpenStreetMap", r.not_found.map(esc)) +
     `<div class="muted">${r.checked} checked${r.not_checked ? `, ${r.not_checked} left — refresh again` : ""}.

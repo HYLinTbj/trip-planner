@@ -50,13 +50,14 @@ def _osm_ref(item: dict) -> str | None:
 def search(q: str, limit: int = 5, base_url: str = DEFAULT_NOMINATIM_URL,
            near: tuple[float, float] | None = None) -> list[dict]:
     """Forward geocode: free text → up to `limit` candidate places. `near` = (lat, lon) keeps
-    it to places around that point."""
+    it to places around that point, and adds `names`: every name OSM has for each, in any
+    language."""
     params = {"q": q, "format": "jsonv2", "limit": limit, "addressdetails": 0, "extratags": 1}
     if near:
         lat, lon = near
         wide = NEAR_DEG / max(0.1, math.cos(math.radians(lat)))
         params |= {"viewbox": f"{lon - wide},{lat - NEAR_DEG},{lon + wide},{lat + NEAR_DEG}",
-                   "bounded": 1}
+                   "bounded": 1, "namedetails": 1}
     resp = httpx.get(
         f"{base_url}/search",
         params=params,
@@ -64,7 +65,8 @@ def search(q: str, limit: int = 5, base_url: str = DEFAULT_NOMINATIM_URL,
         timeout=10.0,
     )
     resp.raise_for_status()
-    return [_norm(it) for it in resp.json()]
+    return [{**_norm(it), **({"names": list((it.get("namedetails") or {}).values())} if near else {})}
+            for it in resp.json()]
 
 
 def lookup(refs: Sequence[str], base_url: str = DEFAULT_NOMINATIM_URL) -> dict[str, dict]:

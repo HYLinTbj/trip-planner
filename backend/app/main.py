@@ -995,6 +995,8 @@ def refresh_hours(req: HoursRefresh, db: Session = Depends(get_session)) -> dict
     return {
         "checked": len(found.checked), "not_checked": found.not_checked,
         "changed": changed, "differs": found.differs, "kept": found.kept,
+        # Their hours changed while OSM was being read, so what it said wasn't stored.
+        "skipped": [c["name"] for c in found.changed if c not in changed],
         "no_hours": found.no_hours, "not_found": found.not_found,
         "trips": _trips_against_hours({(c["city"], c["poi_id"]) for c in changed}, db),
     }

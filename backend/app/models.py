@@ -95,6 +95,8 @@ class POICreate(BaseModel):
         from_osm = self.hours_source == "osm"
         given = (self.hours_rule or "").strip()
         rule = readable_rule(given)
+        if bool(self.open) != bool(self.close):
+            raise ValueError("Fill in both Opens and Closes, or neither.")
         if self.open and self.close:
             if given and not from_osm:
                 raise ValueError("Fill in either Opens and Closes or the opening-hours rule, not both.")

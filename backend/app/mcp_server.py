@@ -109,7 +109,7 @@ def refresh_hours(trip_id: int | None = None, city: str = CITY) -> dict:
     for `city`'s whole library. Hours the user typed are never replaced. Returns `changed` (new
     or different hours, {name, was, now}); `differs` (typed hours OSM disagrees with: tell the
     user, who can take OSM's in the app); `kept` (OSM has no hours any more, the last ones
-    stay); `no_hours` and `not_found` (names); `not_checked` (how many are left: call again);
+    stay); `skipped` (edited meanwhile, so left alone); `no_hours` and `not_found` (names); `not_checked` (how many are left: call again);
     and `trips` (upcoming saved trips with a stop the new hours rule out: offer
     reoptimize_trip). Trips themselves are not changed."""
     try:

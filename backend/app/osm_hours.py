@@ -10,6 +10,7 @@ reported. And hours are never lost: when OSM stops giving readable ones, the las
 import math
 import re
 import time
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -24,6 +25,7 @@ Key = tuple[str, str]           # (city slug, place id)
 
 FIND_MAX = 10                   # searches by name in one refresh; each takes PAUSE_S
 PAUSE_S = 1.0                   # Nominatim allows one request a second
+RECENT_S = 3600                 # asked this recently: not waiting for another refresh
 SAME_PLACE_M = 2000             # an OSM id further from the place than this isn't it
 _FILLER = {"the", "of", "and", "at", "in", "a"}
 
@@ -38,7 +40,7 @@ class Refresh:
     kept: list[dict] = field(default_factory=list)          # OSM has none any more
     no_hours: list[str] = field(default_factory=list)       # hours unknown, OSM has none
     not_found: list[str] = field(default_factory=list)      # not on OSM under this name
-    not_checked: int = 0                                    # over FIND_MAX: refresh again
+    not_checked: int = 0                                    # over FIND_MAX and not asked lately: refresh again
 
 
 def for_new_place(name: str, lat: float, lon: float, osm_ref: str | None,
@@ -76,7 +78,8 @@ def refresh(places: Mapping[Key, POI], areas: Mapping[str, str]) -> Refresh:
 
     # Not asked yet first, then the longest ago, so repeated refreshes reach every place.
     unknown = sorted((k for k in places if k not in hits), key=lambda k: _asked(places[k]))
-    out.not_checked = len(unknown[FIND_MAX:])
+    recent = time.time() - RECENT_S
+    out.not_checked = sum(_asked(places[k]) < recent for k in unknown[FIND_MAX:])
     for key in unknown[:FIND_MAX]:
         p = places[key]
         calls = _wait(calls)
@@ -117,16 +120,19 @@ def _compare(out: Refresh, key: Key, p: POI, hit: dict | None, now: datetime) ->
 def _find(name: str, lat: float, lon: float, area: str | None) -> dict | None:
     """The place on OSM near these coordinates with the same name. The name has to match,
     or "Union Station" would take the hours of a café inside it."""
+    name = re.sub(r"\s*\(.*?\)", "", name).strip() or name    # "Kinkaku-ji (Golden Pavilion)"
     wanted = _words(name, area)
     hits = geocode.search(name, limit=5, near=(lat, lon))
-    same = [h for h in hits if h["osm_ref"] and wanted and _words(h["name"], area) == wanted]
+    same = [h for h in hits if h["osm_ref"] and wanted
+            and any(_words(n, area) == wanted for n in (h["name"], *h.get("names", ())))]
     return next((h for h in same if h["hours_rule"]), same[0] if same else None)
 
 
 def _words(name: str, area: str | None) -> set[str]:
     """What identifies a place by name: "Denver Union Station" in Denver is "Union Station"."""
     def split(text: str) -> set[str]:
-        return set(re.findall(r"\w+", text.lower()))
+        plain = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+        return set(re.findall(r"\w+", plain.lower()))      # "Café" is "cafe"
 
     return split(name) - split(area or "") - _FILLER
 
@@ -137,7 +143,10 @@ def _meters(lat: float, lon: float, hit: dict) -> float:
 
 
 def _asked(p: POI) -> float:
-    return p.hours_checked_at.timestamp() if p.hours_checked_at else 0.0
+    at = p.hours_checked_at
+    if at is None:
+        return 0.0
+    return (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).timestamp()
 
 
 def _wait(calls: int) -> int:

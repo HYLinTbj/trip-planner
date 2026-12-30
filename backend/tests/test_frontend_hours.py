@@ -55,7 +55,7 @@ REPORT = {
     "checked": 5, "not_checked": 2,
     "changed": [{"city": "denver", "poi_id": "a", "name": "Museum", "was": None, "now": RULE, "osm_name": "Museum"}],
     "differs": [{"city": "denver", "poi_id": "b", "name": "Zoo", "was": "24/7", "now": "09:00-16:00", "osm_name": "City Zoo"}],
-    "kept": [], "no_hours": ["Park"], "not_found": [],
+    "kept": [], "skipped": [], "no_hours": ["Park"], "not_found": [],
     "trips": [{"trip_id": 1, "title": "Spring", "problem": "day 1: Museum is closed that day."}],
 }
 
@@ -76,9 +76,9 @@ def test_the_refresh_report_lists_what_changed():
 def test_osm_text_is_escaped_everywhere_it_is_shown():
     entry = {k: EVIL for k in ("city", "poi_id", "name", "was", "now")} | {"osm_name": EVIL + "2"}
     html = report({"checked": 1, "not_checked": 0, "changed": [entry], "differs": [entry], "kept": [entry],
-                   "no_hours": [EVIL], "not_found": [EVIL],
+                   "skipped": [EVIL], "no_hours": [EVIL], "not_found": [EVIL],
                    "trips": [{"trip_id": 1, "title": EVIL, "problem": EVIL}]})
-    assert "<img" not in html and html.count("&lt;img") == 14
+    assert "<img" not in html and html.count("&lt;img") == 15
     candidate = {"name": "A", "status": "resolved", "display_name": "A", "hours_rule": EVIL,
                  "importance": 0.5, "dwell_min": 60, "tags": []}
     html = run_js(f"candidates = [{json.dumps(candidate)}]; renderCandidates(); $('candidates').innerHTML")
