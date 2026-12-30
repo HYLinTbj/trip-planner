@@ -14,8 +14,8 @@ from sqlalchemy.pool import StaticPool
 
 from app import main, models_db, store
 from app.db import Base
-from app.hours import trip_windows
-from app.models import Hours, Lock, POICreate
+from app.hours import rule_from_weekly_hours, trip_windows
+from app.models import Lock, POICreate
 from app.solver import min_to_hhmm, plan_trip
 from tests.conftest import base_line, make_poi
 
@@ -347,7 +347,8 @@ def test_undated_trip_uses_the_most_common_day():
 
 def _set_hours(db, poi_id, hours):
     row = db.get(models_db.POI, ("denver", poi_id))
-    row.hours = {k: Hours(open=o, close=c).model_dump() for k, (o, c) in hours.items()}
+    row.hours_rule = rule_from_weekly_hours(
+        {k: {"open": o, "close": c} for k, (o, c) in hours.items()})
     db.commit()
 
 

@@ -50,6 +50,13 @@ class POI(Base):
     lon: Mapped[float] = mapped_column(Float)
     dwell_min: Mapped[int] = mapped_column(Integer, default=60)
     importance: Mapped[float] = mapped_column(Float, default=0.5)
+    # Opening hours (HYL-344): one rule in OSM's opening_hours format, see models.POI.
+    hours_rule: Mapped[str | None] = mapped_column(String, nullable=True)
+    hours_source: Mapped[str | None] = mapped_column(String, nullable=True)   # osm | manual
+    hours_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    osm_ref: Mapped[str | None] = mapped_column(String, nullable=True)        # such as "W123"
+    # The format before hours_rule. Nothing reads or writes it: it is the way back until the
+    # Denver sign-off (HYL-348), and a small migration drops it after that.
     hours: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     tags: Mapped[list] = mapped_column(JSON, default=list)
     notes: Mapped[str | None] = mapped_column(String, nullable=True)

@@ -6,7 +6,7 @@ Run once on the machine with the routing engines, from the repo root:
     .venv/bin/python scripts/record_trip.py denver --region west
 
 It reads only committed, public data (the city's base in data/cities.json and its places
-in data/pois.<city>.json), never the database or saved trips. It asks the running engine
+in data/pois.<city>.json as they were before HYL-345), never the database or saved trips. It asks the running engine
 for travel times, plans each test trip with the solver as it was before HYL-345 (from git
 history) to have something to compare with, and writes
 backend/tests/fixtures/recorded/<city>.json. It changes nothing else: data/matrix_cache.json
@@ -27,7 +27,7 @@ import httpx  # noqa: E402
 
 from app import engine  # noqa: E402
 from app.matrix import get_matrix_min  # noqa: E402
-from app.models import POI  # noqa: E402
+from app.models import POI, Hours  # noqa: E402
 
 RECORDED = ROOT / "backend" / "tests" / "fixtures" / "recorded"
 SOLVER_BEFORE = "7b78a5e"        # main just before HYL-345
@@ -38,10 +38,19 @@ START_DATE = "2027-03-01"        # a made-up trip on a Monday, so the weekday ke
 WEEKDAYS = ("mon", "tue", "wed")
 
 
+class PlaceBefore(POI):
+    """A place with the hours format of that time, which the solver before HYL-345 reads."""
+    hours: dict[str, Hours] | None = None
+
+
+def file_before(path: str) -> str:
+    return subprocess.run(["git", "-C", str(ROOT), "show", f"{SOLVER_BEFORE}:{path}"],
+                          check=True, capture_output=True, text=True).stdout
+
+
 def solver_before():
     """plan_trip as it was before HYL-345, loaded from git history."""
-    source = subprocess.run(["git", "-C", str(ROOT), "show", f"{SOLVER_BEFORE}:backend/app/solver.py"],
-                            check=True, capture_output=True, text=True).stdout
+    source = file_before("backend/app/solver.py")
     module = types.ModuleType("app.solver_before")
     module.__package__ = "app"
     exec(source, module.__dict__)
@@ -74,7 +83,7 @@ def record(base: dict, places: list[dict], minutes: dict[str, list[list[int]]], 
         for name, start_date, trip_places in (
                 ("same hours every day", None, places),
                 ("closed days, Monday to Wednesday", START_DATE, with_closed_days(places))):
-            pois = [POI(**p) for p in trip_places]
+            pois = [PlaceBefore(**p) for p in trip_places]
             res = plan_before(pois, nodes_to_trip(matrix), [(2 * i, 2 * i + 1) for i in range(DAYS)],
                               [WINDOW] * DAYS, time_limit_s=3, balance=5,
                               day_hour_keys=list(WEEKDAYS) if start_date else None)
@@ -94,7 +103,7 @@ def main() -> None:
     args = ap.parse_args()
 
     base = json.loads((ROOT / "data" / "cities.json").read_text())[args.city]["base"]
-    seed = json.loads((ROOT / "data" / f"pois.{args.city}.json").read_text())
+    seed = json.loads(file_before(f"data/pois.{args.city}.json"))
     places = [{"id": pid, "name": p["name"], "lat": p["lat"], "lon": p["lon"],
                "dwell_min": p["dwell_min"], "importance": p["importance"], "hours": p.get("hours")}
               for pid, p in seed.items()]

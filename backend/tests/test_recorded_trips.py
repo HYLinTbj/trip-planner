@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from app.hours import trip_windows
+from app.hours import rule_from_weekly_hours, trip_windows
 from app.models import POI
 from app.solver import plan_trip
 from tests.conftest import matrix_from_positions
@@ -25,7 +25,8 @@ def _plan(rec, trip, poi_windows=None):
     """Plan a recorded trip and walk the result: every visit inside an opening, every leg
     given its full recorded time, every day back in time."""
     n_days, window = trip["days"], tuple(trip["window"])
-    pois = [POI(**p) for p in trip["places"]]
+    # Recordings hold the hours format from before HYL-344, which the solver before could read.
+    pois = [POI(**p, hours_rule=rule_from_weekly_hours(p["hours"])) for p in trip["places"]]
     dates = None
     if trip["start_date"]:
         dates = [date.fromisoformat(trip["start_date"]) + timedelta(days=i) for i in range(n_days)]

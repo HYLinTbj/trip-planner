@@ -26,12 +26,16 @@ from collections.abc import Mapping, Sequence
 from datetime import date, datetime, time, timedelta
 from functools import lru_cache
 
-from opening_hours import InvalidCoordinatesError, OpeningHours, ParserError, State
-from pydantic import ValidationError
+from typing import TYPE_CHECKING
 
-from .models import POI, Hours
+from opening_hours import InvalidCoordinatesError, OpeningHours, ParserError, State
+from pydantic import BaseModel, ValidationError
+
+if TYPE_CHECKING:
+    from .models import POI
 
 DAY = 1440                      # minutes
+MAX_RULE = 255                  # characters; OSM's own limit for a tag's value
 TYPICAL_DAYS = 364              # 52 whole weeks, so every weekday counts equally
 
 Interval = tuple[int, int]
@@ -55,6 +59,14 @@ _NEVER_CLAUSE = re.compile(rf'{_NEVER_RANGE}(?:\s*(?:open|unknown|off|closed))?(
 _NOTE = re.compile(r'([^;|,"]*)("[^"]*")')
 _MORNING = ("dawn", "sunrise")
 _EVENING = ("sunset", "dusk")
+
+
+
+class Hours(BaseModel):
+    """One day's opening in the hours format places had before HYL-344."""
+    open: str   # "HH:MM"
+    close: str  # "HH:MM"
+
 
 Sun = dict[str, int]            # one day's dawn, sunrise, sunset and dusk, in minutes
 
@@ -103,14 +115,14 @@ def typical_intervals(rule: str | None, lat: float, lon: float, start: date) -> 
     return min(middles)[1][1]
 
 
-def trip_windows(pois: Sequence[POI], dates: Sequence[date] | None,
+def trip_windows(pois: Sequence["POI"], dates: Sequence[date] | None,
                  num_days: int) -> dict[str, list[DayIntervals]]:
     """Every place's open intervals on each trip day, by place id: what the solver and
     re-timing plan on. `dates` is the trip's calendar dates; None = a trip with no start
     date, where each place uses its most common day."""
     windows = {}
     for p in pois:
-        rule = rule_from_weekly_hours(p.hours)
+        rule = p.hours_rule
         if rule is None:
             windows[p.id] = [None] * num_days
         elif dates is None:
@@ -131,8 +143,42 @@ def visit_starts(day: DayIntervals, day_start: int, day_end: int, dwell_min: int
     return [(first, last) for first, last in starts if first <= last]
 
 
+def readable_rule(text: str | None) -> str | None:
+    """`text` (from OSM or typed) as a rule to store, or None when it is blank, too long or
+    won't parse. Every rule goes through here before it is stored."""
+    rule = " ".join((text or "").split())           # the parser rejects two spaces in a row
+    if not rule or len(rule) > MAX_RULE or not rule.isprintable():
+        return None
+    try:
+        OpeningHours(rule)
+    except ParserError:
+        return None
+    return rule
+
+
+def same_rule(a: str | None, b: str | None) -> bool:
+    """Whether two rules say the same, however they are written: "Mo-Su 09:00-17:00" is
+    "09:00-17:00". One that can't be read counts as none."""
+    a, b = readable_rule(a), readable_rule(b)
+    if a is None or b is None:
+        return a is b
+    return a == b or str(OpeningHours(a).normalize()) == str(OpeningHours(b).normalize())
+
+
+def typed_rule(opens: str, closes: str) -> str:
+    """The add form's Opens and Closes as a rule for every day. ValueError says what is wrong."""
+    rule = rule_from_weekly_hours({"default": {"open": opens, "close": closes}})
+    if rule is None:
+        raise ValueError("Opens and Closes must be times like 09:00 and 17:00.")
+    if rule == "off":
+        raise ValueError("Opens and Closes are the same time. For a place that never closes, "
+                         "use the rule 24/7.")
+    return rule
+
+
 def rule_from_weekly_hours(hours: Mapping[str, Hours | dict] | None) -> str | None:
-    """Today's stored hours ({"default" | "mon".."sun": {open, close}}) as a rule.
+    """The hours format from before HYL-344 ({"default" | "mon".."sun": {open, close}}) as a
+    rule. The migration that added `pois.hours_rule` converts stored places with this.
 
     Keeps HYL-97's meaning: a weekday's own entry, else "default", else closed that day.
     A dict with neither uses its first entry every day. None when there are no hours or a
