@@ -2,8 +2,8 @@
 
 This is where "the LLM is not a source of truth" is enforced: every proposed name
 is located by geocoding (`geocode.search` → Nominatim), never by trusting the
-model, and opening hours are left null (filled later from OSM/curation, never the
-LLM). Reuses the same geocoder the manual "add a POI" flow uses.
+model, and opening hours are whatever OSM has for the place it was located at, or null
+(never the LLM's). Reuses the same geocoder the manual "add a POI" flow uses.
 """
 
 import re
@@ -59,6 +59,7 @@ def ground(proposed: list[ProposedPOI], area: str | None, existing: dict[str, PO
         if hits:
             h = hits[0]
             c.lat, c.lon, c.display_name, c.status = h["lat"], h["lon"], h["display_name"], "resolved"
+            c.hours_rule, c.osm_ref = h.get("hours_rule"), h.get("osm_ref")
         else:
             c.status = "unresolved"
         out.append(c)

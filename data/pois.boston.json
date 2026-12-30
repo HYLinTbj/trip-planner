@@ -10,7 +10,8 @@
   "fenway-park": {
     "name": "Fenway Park", "lat": 42.3467, "lon": -71.0972,
     "dwell_min": 90, "importance": 0.85,
-    "hours": { "default": { "open": "09:00", "close": "17:00" } },
+    "hours_rule": "Mo-Su 09:00-17:00",
+    "hours_source": "manual",
     "tags": ["baseball", "iconic"], "status": "idea"
   },
   "boston-common": {
@@ -24,13 +25,17 @@
   "mfa": {
     "name": "Museum of Fine Arts", "lat": 42.3394, "lon": -71.0942,
     "dwell_min": 120, "importance": 0.8,
-    "hours": { "default": { "open": "10:00", "close": "17:00" } },
+    "hours_rule": "We, Sa-Mo 10:00-17:00; Th-Fr 10:00-22:00",
+    "hours_source": "osm",
+    "hours_checked_at": "2026-12-23T00:00:00+00:00",
     "tags": ["museum", "indoor"], "status": "idea"
   },
   "aquarium": {
     "name": "New England Aquarium", "lat": 42.3592, "lon": -71.0494,
     "dwell_min": 90, "importance": 0.7,
-    "hours": { "default": { "open": "09:00", "close": "18:00" } },
+    "hours_rule": "Mo-Fr 09:00-18:00; Sa,Su 09:00-18:00",
+    "hours_source": "osm",
+    "hours_checked_at": "2026-12-23T00:00:00+00:00",
     "tags": ["aquarium", "family"], "status": "idea"
   },
   "bunker-hill": {

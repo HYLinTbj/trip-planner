@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from . import places, store
+from . import osm_hours, places, store
 from .candidates import ground
 from .check import Travel, check_locks, check_plan, describe
 from .db import get_session
@@ -34,7 +34,7 @@ from .engine import (DEFAULT_PROFILE, ROUTING_ENGINE, base_url as engine_base_ur
                      table_durations, to_minutes,
                      transit_route_seconds as engine_transit_route_seconds)
 from .geocode import reverse as geocode_reverse, search as geocode_search
-from .hours import DayIntervals, trip_windows
+from .hours import DAY, DayIntervals, readable_rule, trip_windows
 from .llm import LLMNotConfigured, propose_candidates
 from .matrix import cached_matrix_min, get_matrix_min, get_mixed_matrix_min, inflate_travel
 from .models import POI, DayAnchor, DayWindow, Lock, POICreate, SuggestRequest
@@ -961,6 +961,102 @@ def remove_poi(poi_id: str, city: str = DEFAULT_CITY,
     return {"ok": True, "deleted": poi_id}
 
 
+# --- Opening hours from OpenStreetMap (HYL-344) -------------------------------
+
+class HoursRefresh(BaseModel):
+    """The places to ask OSM about again: a saved trip's, or a city's whole library."""
+    trip_id: int | None = None
+    city: str = DEFAULT_CITY
+
+
+@app.post("/hours/refresh")
+def refresh_hours(req: HoursRefresh, db: Session = Depends(get_session)) -> dict:
+    """Re-read opening hours from OSM and list what changed. Hours the user typed are never
+    replaced: where OSM says something else, `differs` lists it, and /hours/use-osm takes it.
+    `trips` lists stops of upcoming saved trips that the new hours no longer allow."""
+    if req.trip_id is None:
+        pois = {(req.city, pid): p for pid, p in store.load_pois(req.city, db).items()}
+    else:
+        t = store.get_trip(req.trip_id, db)
+        if t is None:
+            raise HTTPException(status_code=404, detail=f"No trip {req.trip_id}")
+        if t.mode == "route":
+            pois = {tuple(p.id.split(":", 1)): p for p in store.load_trip_pool(t.id, db)}
+        else:                       # a base trip draws on its city's whole library
+            pois = {(t.city_slug, pid): p for pid, p in store.load_pois(t.city_slug, db).items()}
+    areas = {c.slug: c.label for c in store.list_cities(db)}
+    try:
+        found = osm_hours.refresh(pois, areas)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=502,
+                            detail=f"Couldn't read OpenStreetMap, so no hours changed: {exc}") from exc
+    written = store.save_hours(pois, found.updates, db)
+    changed = [c for c in found.changed if (c["city"], c["poi_id"]) in written]
+    return {
+        "checked": len(found.checked), "not_checked": found.not_checked,
+        "changed": changed, "differs": found.differs, "kept": found.kept,
+        "no_hours": found.no_hours, "not_found": found.not_found,
+        "trips": _trips_against_hours({(c["city"], c["poi_id"]) for c in changed}, db),
+    }
+
+
+class UseOsmHours(BaseModel):
+    """Take OSM's hours for a place whose own were typed. `was` and `hours_rule` are the two
+    the user was shown."""
+    city: str
+    poi_id: str
+    was: str | None
+    hours_rule: str
+
+
+@app.post("/hours/use-osm")
+def use_osm_hours(req: UseOsmHours, db: Session = Depends(get_session)) -> dict:
+    key = (req.city, req.poi_id)
+    poi = store.load_pois(req.city, db).get(req.poi_id)
+    if poi is None:
+        raise HTTPException(status_code=404, detail=f"No POI with id {req.poi_id!r} in {req.city!r}")
+    rule = readable_rule(req.hours_rule)
+    if rule is None:
+        raise HTTPException(status_code=422, detail="That opening-hours rule can't be read.")
+    if poi.hours_rule != req.was or key not in store.save_hours(
+            {key: poi}, {key: {"hours_rule": rule, "hours_source": "osm"}}, db):
+        raise HTTPException(status_code=409, detail=f"The hours of {poi.name} have changed since. "
+                                                    "Refresh hours again.")
+    return {"ok": True, "trips": _trips_against_hours({key}, db)}
+
+
+def _trips_against_hours(changed: set[tuple[str, str]], db: Session) -> list[dict]:
+    """The saved trips still to come (or under way) with a planned stop at a `changed` place
+    outside its hours now, as the checker reads them: [{trip_id, title, problem}]. A trip isn't
+    changed here; Re-optimize fixes it."""
+    out = []
+    # The server's date can be a day ahead of the traveler's.
+    trips = [t for t in store.dated_trips(db)
+             if t.start_date + timedelta(days=t.num_days) >= date.today()] if changed else []
+    for t in trips:
+        def ref(poi_id: str) -> tuple[str, str]:
+            return tuple(poi_id.split(":", 1)) if t.mode == "route" else (t.city_slug, poi_id)
+
+        rows = [s for s in store.trip_stops(t.id, db) if s.poi_id and ref(s.poi_id) in changed]
+        if not rows:
+            continue
+        pois = [p if t.mode == "route" else p.model_copy(update={"id": p.id.split(":", 1)[1]})
+                for p in store.load_pois_by_refs(list({ref(s.poi_id) for s in rows}), db)]
+        # Only the hours are in question, so each stop is read on its own ("replanned") and
+        # no day has an end to run past.
+        days = [{"replanned": True, "stops": [
+                    {"poi_id": s.poi_id, "name": s.name, "arrival": s.arrival_min,
+                     "departure": s.departure_min, "status": s.status}
+                    for s in rows if s.day_index == d]} for d in range(t.num_days)]
+        problems = check_plan(days, [(0, 2 * DAY)] * t.num_days,
+                              trip_windows(pois, _trip_dates(t.start_date, t.num_days), t.num_days),
+                              fresh=False)
+        if problems:
+            out.append({"trip_id": t.id, "title": t.title,
+                        "problem": describe(problems, t.num_days)})
+    return out
+
+
 # --- Geocoding: Nominatim proxy for search-to-add and click-to-add ------------
 
 @app.get("/geocode")
@@ -990,7 +1086,7 @@ def reverse(lat: float, lon: float) -> dict:
 def suggest(req: SuggestRequest, city: str = DEFAULT_CITY,
             db: Session = Depends(get_session)) -> dict:
     """A trip brief → grounded candidate POIs. The model proposes names only; we
-    geocode them (hours are never taken from the model). Returns staged candidates
+    geocode them (hours come from OSM, never from the model). Returns staged candidates
     for the user to accept — nothing is added to the library or solved here."""
     existing = store.load_pois(city, db)
     try:
