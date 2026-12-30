@@ -75,6 +75,12 @@
           <label>Opens<input id="f-open" placeholder="09:00" /></label>
           <label>Closes<input id="f-close" placeholder="17:00" /></label>
         </div>
+        <div id="f-osm" class="hint muted" hidden></div>
+        <details id="f-advanced" class="advanced">
+          <summary>Different hours by day</summary>
+          <label>Opening-hours rule<input id="f-rule" maxlength="255" autocomplete="off" placeholder="Tu-Su 10:00-17:00; Th 10:00-19:00" /></label>
+          <div class="hint muted">Days are Mo Tu We Th Fr Sa Su, and days you leave out are closed. Use 24/7 for a place that never closes.</div>
+        </details>
         <label>Tags<input id="f-tags" placeholder="temple, garden, quiet" /></label>
         <label>Notes<input id="f-notes" autocomplete="off" /></label>
         <div class="btns">
@@ -83,6 +89,11 @@
         </div>
         <div class="hint muted">Drag the 📍 pin to fine-tune the spot, or click the map to move it.</div>
       </form>
+
+      <div class="hours-refresh">
+        <button id="hours-refresh" class="linkbtn" type="button" title="Read your places' opening hours from OpenStreetMap again. Hours you typed are kept.">↻ Refresh opening hours</button>
+        <div id="hours-report"></div>
+      </div>
 
       <details class="sec">
         <summary>✨ Suggest places (AI)</summary>

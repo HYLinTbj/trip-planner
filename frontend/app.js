@@ -62,6 +62,16 @@ let geometryPending = false; // guard so overlapping /route-geometry fetches don
 const cityQ = () => (currentCity ? "?city=" + encodeURIComponent(currentCity) : "");
 
 // Disable the action buttons while a solve/save is in flight.
+// What a failed request says went wrong, in words for the status line.
+async function problem(res) {
+  const text = await res.text();
+  try {
+    const { detail } = JSON.parse(text);
+    if (typeof detail === "string") return detail;
+    return detail.map((d) => d.msg.replace(/^Value error, /, "")).join(" ");
+  } catch (e) { return text || `error ${res.status}`; }
+}
+
 function setBusy(on) {
   ["go", "reopt", "reopt-bar", "trip-save"].forEach((id) => { const b = $(id); if (b) b.disabled = on; });
 }
@@ -761,6 +771,7 @@ function drawPool() {
       : `<br><button class="linkbtn" onclick="removePoi('${p.id}')">✕ remove from library</button>`;
     L.marker([p.lat, p.lon], { icon: poolIcon() }).addTo(poolLayer).bindPopup(
       `<b>${esc(p.name)}</b>${tags ? `<br><span class="muted">${esc(tags)}</span>` : ""}` +
+      `<br><span class="muted">${p.hours_rule ? `Hours: ${esc(p.hours_rule)}` : "Hours unknown"}</span>` +
       `<br><span class="muted">${where} · Re-optimize to route</span>${rm}`
     );
   });
@@ -797,6 +808,7 @@ async function runSearch(q) {
       $("q").value = hits[i].name;
       map.flyTo([hits[i].lat, hits[i].lon], 15);
       beginAdd(hits[i].lat, hits[i].lon, hits[i].name);
+      setOsm(hits[i]);
     };
   });
 }
@@ -805,11 +817,13 @@ map.on("click", async (e) => {
   const { lat, lng } = e.latlng;
   if (draft) { draft.marker.setLatLng([lat, lng]); return; }  // already adding → just nudge the pin
   beginAdd(lat, lng, "");
+  const mine = draft;
   try {                                                       // best-effort name prefill
     const res = await fetch(`/reverse?lat=${lat}&lon=${lng}`);
-    if (res.ok && draft) {
-      const r = await res.json();
-      if (r.name && !val("f-name")) $("f-name").value = r.name;
+    const r = res.ok ? await res.json() : {};
+    if (r.name && draft === mine && !val("f-name")) {
+      $("f-name").value = r.name;
+      setOsm(r, true);
     }
   } catch (e) { /* reverse-geocode is optional; the user can just type a name */ }
 });
@@ -817,13 +831,45 @@ map.on("click", async (e) => {
 function beginAdd(lat, lon, name) {
   draftLayer.clearLayers();
   const marker = L.marker([lat, lon], { icon: draftIcon(), draggable: true }).addTo(draftLayer);
-  draft = { marker };
+  draft = { marker, osm: null };
   $("f-name").value = name || "";
   $("f-dwell").value = 60;
-  $("f-open").value = ""; $("f-close").value = "";
+  $("f-open").value = ""; $("f-close").value = ""; $("f-rule").value = "";
+  setOsm(null);
   $("f-tags").value = ""; $("f-notes").value = "";
   $("addform").hidden = false;
   $("f-name").focus();
+}
+
+// Take the hours and OSM id of the OpenStreetMap place being added, or null to forget them.
+// `clicked` = it is only the nearest thing to a click on the map.
+function setOsm(hit, clicked = false) {
+  const old = draft.osm;
+  if (old && old.hours_rule && val("f-rule") === old.hours_rule) $("f-rule").value = "";
+  draft.osm = hit && { name: hit.name, osm_ref: hit.osm_ref || null, hours_rule: hit.hours_rule || null, clicked };
+  const rule = draft.osm && draft.osm.hours_rule;
+  if (rule) $("f-rule").value = rule;
+  $("f-advanced").open = !!rule;
+  $("f-osm").hidden = !hit;
+  $("f-osm").textContent = !hit ? "" : rule
+    ? `Hours filled in from OpenStreetMap (${hit.name}). Type your own to replace them.`
+    : "OpenStreetMap has no hours for this place. Without any, it is planned as always open.";
+}
+
+// The nearest thing to a click may be a café inside the place the user means. Another name
+// means another place, so its hours don't count.
+$("f-name").addEventListener("input", () => {
+  if (draft && draft.osm && draft.osm.clicked && val("f-name").trim() !== draft.osm.name) setOsm(null);
+});
+
+// The add form's hours for POST /pois. Typed ones win over OpenStreetMap's.
+function hoursPayload() {
+  const open = val("f-open").trim(), close = val("f-close").trim(), rule = val("f-rule").trim();
+  const osm = draft.osm || {};
+  const untouched = !!rule && rule === osm.hours_rule;
+  const cleared = !rule && !!osm.hours_rule;       // OSM's hours are wrong: a refresh must not bring them back
+  return { open, close, hours_rule: rule || null, osm_ref: osm.osm_ref || null,
+           hours_source: untouched ? "osm" : rule || cleared ? "manual" : null };
 }
 
 function endAdd() {
@@ -846,18 +892,85 @@ $("addform").addEventListener("submit", async (ev) => {
     name, lat, lon: lng,
     importance: +val("f-importance"),
     dwell_min: +val("f-dwell") || 60,
-    open: val("f-open").trim(),
-    close: val("f-close").trim(),
+    ...hoursPayload(),
     tags: val("f-tags").split(",").map((t) => t.trim()).filter(Boolean),
     notes: val("f-notes").trim() || null,
   };
   const res = await fetch("/pois" + cityQ(), {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
-  if (!res.ok) { setStatus(`Couldn't add: ${res.status} ${await res.text()}`, true); return; }
+  if (!res.ok) { setStatus(`Couldn't add: ${await problem(res)}`, true); return; }
   endAdd();
   await loadPois();
   setStatus(`Added “${name}” — Re-optimize to include it`, true);
+});
+
+// ===== Opening hours from OpenStreetMap (HYL-344) ==============================
+let hoursReport = null;    // the last refresh: what POST /hours/refresh returned
+
+async function refreshHours() {
+  setStatus("Reading opening hours from OpenStreetMap…");
+  $("hours-refresh").disabled = true;
+  try {
+    const res = await fetch("/hours/refresh", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(currentTrip ? { trip_id: currentTrip.id } : { city: currentCity }),
+    });
+    if (!res.ok) { setStatus(`⚠ ${await problem(res)}`, true); return; }
+    hoursReport = await res.json();
+    renderHoursReport();
+    await loadPois();
+    const n = hoursReport.changed.length;
+    setStatus(n ? `New hours for ${n} place${n > 1 ? "s" : ""} — Re-optimize to use them` : "No opening hours changed.", n > 0);
+  } catch (e) { setStatus("Network error — is the server running?", true); }
+  finally { $("hours-refresh").disabled = false; }
+}
+
+const hoursText = (rule) => rule ? esc(rule) : "unknown";
+
+function renderHoursReport() {
+  const r = hoursReport;
+  if (!r) { $("hours-report").innerHTML = ""; return; }
+  const part = (title, items) => items.length
+    ? `<div class="hr-part"><b>${title}</b><ul>${items.map((i) => `<li>${i}</li>`).join("")}</ul></div>` : "";
+  const osmName = (c) => c.osm_name && c.osm_name !== c.name ? ` <span class="muted">(${esc(c.osm_name)} on the map)</span>` : "";
+  $("hours-report").innerHTML =
+    part("Trips with a stop outside the new hours", r.trips.map((t) => `${esc(t.title)}: ${esc(t.problem)}`)) +
+    part("Changed", r.changed.map((c) => `${esc(c.name)}${osmName(c)}: ${hoursText(c.was)} → ${hoursText(c.now)}`)) +
+    part("OpenStreetMap differs from your hours", r.differs.map((c, i) =>
+      `${esc(c.name)}${osmName(c)}: yours ${hoursText(c.was)}, theirs ${hoursText(c.now)}
+       <button class="linkbtn" type="button" data-use="${i}">use theirs</button>`)) +
+    part("No longer on OpenStreetMap, last hours kept", r.kept.map((c) => `${esc(c.name)}: ${hoursText(c.was)}`)) +
+    part("Hours still unknown", r.no_hours.map(esc)) +
+    part("Not found on OpenStreetMap", r.not_found.map(esc)) +
+    `<div class="muted">${r.checked} checked${r.not_checked ? `, ${r.not_checked} left — refresh again` : ""}.
+     <button class="linkbtn" type="button" data-close="1">close</button></div>`;
+}
+
+async function useOsmHours(i) {
+  const report = hoursReport, c = report.differs[i];
+  let res;
+  try {
+    res = await fetch("/hours/use-osm", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ city: c.city, poi_id: c.poi_id, was: c.was, hours_rule: c.now }),
+    });
+  } catch (e) { setStatus("Network error — is the server running?", true); return; }
+  if (!res.ok) { setStatus(`⚠ ${await problem(res)}`, true); return; }
+  const { trips } = await res.json();
+  report.differs = report.differs.filter((d) => d !== c);
+  report.changed.push(c);
+  report.trips = [...report.trips.filter((t) => !trips.some((u) => u.trip_id === t.trip_id)), ...trips];
+  if (hoursReport === report) renderHoursReport();
+  await loadPois();
+  setStatus(`${c.name} now has OpenStreetMap's hours — Re-optimize to use them`, true);
+}
+
+$("hours-refresh").addEventListener("click", refreshHours);
+$("hours-report").addEventListener("click", (ev) => {
+  const { use, close } = ev.target.dataset;
+  if (use !== undefined) useOsmHours(+use);
+  if (close) { hoursReport = null; renderHoursReport(); }
 });
 
 // ===== AI suggestions (step 5): brief -> grounded candidates -> accept ========
@@ -895,6 +1008,7 @@ function renderCandidates() {
         <b>${esc(c.name)}</b>${c.duplicate ? ' <span class="badge remove">in library</span>' : ""}
       </div>
       <div class="muted c-loc">${bad ? "⚠ couldn’t locate — edit the name and re-suggest" : esc(c.display_name)}</div>
+      ${bad ? "" : `<div class="muted c-loc">${c.hours_rule ? `Hours: ${esc(c.hours_rule)}` : "Hours unknown"}</div>`}
       ${c.rationale ? `<div class="c-why">${esc(c.rationale)}</div>` : ""}
       <div class="row">
         <label class="mini">imp <input class="c-imp" data-i="${i}" type="number" step="0.05" min="0" max="1" value="${c.importance}"></label>
@@ -933,6 +1047,7 @@ async function acceptCandidates() {
   const bodies = picked.map((c) => ({
     name: c.name, lat: c.lat, lon: c.lon,
     importance: +c.importance, dwell_min: +c.dwell_min || 60,
+    osm_ref: c.osm_ref, hours_rule: c.hours_rule, hours_source: c.hours_rule ? "osm" : null,
     tags: c.tags || [], notes: c.rationale || null,   // keep the LLM's "why" as the POI note
   }));
   const res = await fetch("/pois/batch" + cityQ(), {
