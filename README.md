@@ -172,6 +172,11 @@ would be sluggish on every edit); hit **Re-optimize** to fold new places into th
 itinerary. Geocoding is OpenStreetMap **Nominatim**, proxied by the backend
 (`/geocode`, `/reverse`). Remove a place from its map-marker popup.
 
+**Opening hours** come from OpenStreetMap when it has them, and the add form shows what it
+filled in. Hours you type win. **↻ Refresh opening hours** reads them again for the loaded
+trip's places (or the city's library), lists what changed and which upcoming trips have a
+stop the new hours rule out, and offers OpenStreetMap's hours where yours differ.
+
 ## AI suggestions (step 5)
 
 Describe a trip in the sidebar — *"4 days in Kyoto in winter with kids, love
@@ -202,8 +207,8 @@ else works unchanged.
 The planner is also an **MCP server**, so any MCP client (Claude Desktop/Code,
 Cursor) can drive it through the same grounded tools — *"any AI proposes, the app
 disposes."* Tools: `search_places` (ground a name → coordinates), `list_pois`,
-`add_poi` (opening hours are **not** accepted — the agent can't fabricate them),
-`delete_poi`, and `plan_trip` (feasibility-checked itinerary, walking or driving,
+`add_poi` (opening hours are **not** accepted — the server reads them from OpenStreetMap),
+`refresh_hours`, `delete_poi`, and `plan_trip` (feasibility-checked itinerary, walking or driving,
 honoring locks). Prereqs: **Postgres up and seeded** (the POI library + trip store), the
 routing engine running (Valhalla, Path A) for `plan_trip`, and network for
 `search_places`. Point your client at it — Claude

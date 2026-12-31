@@ -24,7 +24,9 @@ def _to_poi(row: m.POI) -> POI:
     return POI(
         id=row.id, name=row.name, lat=row.lat, lon=row.lon,
         dwell_min=row.dwell_min, importance=row.importance,
-        hours=row.hours, tags=row.tags or [], notes=row.notes, status=row.status,
+        hours_rule=row.hours_rule, hours_source=row.hours_source,
+        hours_checked_at=row.hours_checked_at, osm_ref=row.osm_ref,
+        tags=row.tags or [], notes=row.notes, status=row.status,
     )
 
 
@@ -57,7 +59,7 @@ def add_poi(city: str, create: POICreate, db: Session) -> POI:
     """Assign a city-unique id, persist, and return the new POI."""
     existing = set(db.scalars(select(m.POI.id).where(m.POI.city_slug == city)).all())
     poi = create.to_poi(_unique_id(create.name, existing))
-    fields = poi.model_dump(mode="json", exclude={"id"})   # name/lat/lon/.../hours/tags
+    fields = poi.model_dump(exclude={"id"})     # name/lat/lon/.../hours_rule/tags
     db.add(m.POI(city_slug=city, id=poi.id, **fields))
     db.commit()
     return poi
@@ -71,6 +73,31 @@ def delete_poi(city: str, poi_id: str, db: Session) -> bool:
     db.delete(row)
     db.commit()
     return True
+
+
+def save_hours(seen: dict[tuple[str, str], POI], updates: dict[tuple[str, str], dict],
+               db: Session) -> set[tuple[str, str]]:
+    """Write new hours fields (hours_rule, hours_source, hours_checked_at, osm_ref) by
+    (city, id), and return the places written. `seen` is each place as it was when the new
+    hours were worked out: one that is gone or has other hours by now is left alone."""
+    if not updates:
+        return set()
+    rows = db.scalars(
+        select(m.POI).where(tuple_(m.POI.city_slug, m.POI.id).in_(list(updates)))
+        .with_for_update().execution_options(populate_existing=True)
+    ).all()
+    written = set()
+    for row in rows:
+        key = (row.city_slug, row.id)
+        was = seen[key]
+        if (row.hours_rule, row.hours_source, row.osm_ref) != (
+                was.hours_rule, was.hours_source, was.osm_ref):
+            continue
+        for field, value in updates[key].items():
+            setattr(row, field, value)
+        written.add(key)
+    db.commit()
+    return written
 
 
 # --- Cities (the registry the UI + geocoding bias read) ----------------------
@@ -351,9 +378,21 @@ def load_pois_by_refs(refs: list[tuple[str, str]], db: Session) -> list[POI]:
     return [_to_poi(r).model_copy(update={"id": pool_poi_id(r.city_slug, r.id)}) for r in rows]
 
 
-def load_trip_pool(trip_id: int, db: Session) -> list[POI]:
-    """The trip's candidate POIs (spans towns/places), skipping any since-deleted."""
+def trip_pool_refs(trip_id: int, db: Session) -> list[tuple[str, str]]:
     refs = db.execute(
         select(m.TripPoi.city_slug, m.TripPoi.poi_id).where(m.TripPoi.trip_id == trip_id)
     ).all()
-    return load_pois_by_refs([(c, p) for c, p in refs], db)
+    return [(c, p) for c, p in refs]
+
+
+def load_trip_pool(trip_id: int, db: Session) -> list[POI]:
+    """The trip's candidate POIs (spans towns/places), skipping any since-deleted."""
+    return load_pois_by_refs(trip_pool_refs(trip_id, db), db)
+
+
+def dated_trips(db: Session) -> list[m.Trip]:
+    """Every saved trip with a start date, soonest first."""
+    return list(db.scalars(
+        select(m.Trip).where(m.Trip.start_date.is_not(None))
+        .order_by(m.Trip.start_date, m.Trip.id)
+    ).all())

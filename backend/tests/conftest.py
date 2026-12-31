@@ -11,7 +11,8 @@ import pytest
 
 from app import main, solver
 from app.check import Travel, check_plan
-from app.models import POI, Hours
+from app.hours import rule_from_weekly_hours
+from app.models import POI
 
 
 def checked(plan_trip):
@@ -53,17 +54,12 @@ def make_poi(
     lat: float = 0.0,
     lon: float = 0.0,
 ) -> POI:
-    """Build a models.POI for solver tests. `hours` accepts either Hours objects or
-    plain {"open": "HH:MM", "close": "HH:MM"} dicts, e.g. {"default": {...}}."""
-    parsed = None
-    if hours is not None:
-        parsed = {
-            k: v if isinstance(v, Hours) else Hours(**v)
-            for k, v in hours.items()
-        }
+    """Build a models.POI for solver tests. `hours` is a short way to write its rule: by
+    weekday or "default", e.g. {"default": {"open": "09:00", "close": "17:00"}}."""
     return POI(
         id=poi_id, name=name or poi_id, lat=lat, lon=lon,
-        importance=importance, dwell_min=dwell_min, hours=parsed,
+        importance=importance, dwell_min=dwell_min,
+        hours_rule=rule_from_weekly_hours(hours),
     )
 
 

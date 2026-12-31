@@ -5,12 +5,9 @@
     "lon": -104.9893,
     "dwell_min": 90,
     "importance": 0.8,
-    "hours": {
-      "default": {
-        "open": "10:00",
-        "close": "17:00"
-      }
-    },
+    "hours_rule": "Mo-Th,Sa,Su 10:00-17:00; Fr 10:00-20:00",
+    "hours_source": "osm",
+    "hours_checked_at": "2026-12-23T00:00:00+00:00",
     "tags": [
       "museum",
       "indoor"
@@ -23,12 +20,8 @@
     "lon": -104.9609,
     "dwell_min": 75,
     "importance": 0.7,
-    "hours": {
-      "default": {
-        "open": "09:00",
-        "close": "17:00"
-      }
-    },
+    "hours_rule": "Mo-Su 09:00-17:00",
+    "hours_source": "manual",
     "tags": [
       "garden",
       "nature"
@@ -41,12 +34,9 @@
     "lon": -104.9426,
     "dwell_min": 120,
     "importance": 0.75,
-    "hours": {
-      "default": {
-        "open": "09:00",
-        "close": "17:00"
-      }
-    },
+    "hours_rule": "Mo-Su 09:00-17:00",
+    "hours_source": "osm",
+    "hours_checked_at": "2026-12-23T00:00:00+00:00",
     "tags": [
       "museum",
       "family"
@@ -59,12 +49,9 @@
     "lon": -104.9512,
     "dwell_min": 120,
     "importance": 0.65,
-    "hours": {
-      "default": {
-        "open": "09:00",
-        "close": "17:00"
-      }
-    },
+    "hours_rule": "09:00-16:00",
+    "hours_source": "osm",
+    "hours_checked_at": "2026-12-23T00:00:00+00:00",
     "tags": [
       "zoo",
       "family"

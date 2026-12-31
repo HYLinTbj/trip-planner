@@ -3,7 +3,7 @@
 "AI proposes, the app disposes" over MCP: the external agent proposes place *names*;
 these tools ground and dispose. `search_places` resolves a name to real coordinates
 (our Nominatim proxy); `add_poi` stores a grounded place and deliberately accepts NO
-opening hours — the agent can't fabricate them, they come from OSM/curation; and
+opening hours — the agent can't fabricate them, the server reads them from OSM itself; and
 `plan_trip` returns a feasibility-checked itinerary from the same solver + routing
 engine the web app uses. Same grounding, different front door.
 
@@ -14,7 +14,7 @@ from datetime import date
 
 from mcp.server.fastmcp import FastMCP
 
-from . import geocode, main, places, store
+from . import geocode, main, osm_hours, places, store
 from .db import SessionLocal
 from .models import Lock, POICreate
 
@@ -32,7 +32,8 @@ def search_places(query: str, limit: int = 5) -> list[dict]:
     """Resolve a place name to real coordinates via OpenStreetMap (Nominatim).
     Use this to GROUND a place you're proposing before adding it — never invent
     coordinates yourself. Returns up to `limit` candidates: {name, display_name,
-    lat, lon}."""
+    lat, lon, osm_ref, hours_rule}. `osm_ref` is the place's OpenStreetMap id: pass it on to
+    add_poi. `hours_rule` is its opening hours there, or null when OSM has none."""
     return geocode.search(query, limit=limit)
 
 
@@ -87,16 +88,35 @@ def list_pois(city: str = CITY) -> list[dict]:
 @mcp.tool()
 def add_poi(name: str, lat: float, lon: float, importance: float = 0.5,
             dwell_min: int = 60, tags: list[str] | None = None,
-            notes: str | None = None, city: str = CITY) -> dict:
+            notes: str | None = None, city: str = CITY, osm_ref: str | None = None) -> dict:
     """Add a grounded place to the library. Get `lat`/`lon` from `search_places`
-    first. Opening hours are intentionally NOT accepted here — they must come from
-    real data, not a model. `importance` (0–1) governs drop order when a day is
+    first, and pass its `osm_ref` too. Opening hours are intentionally NOT accepted here:
+    this tool reads them from OpenStreetMap itself, and `hours_rule` in the result is null when
+    there are none (the place is then planned as open). `importance` (0–1) governs drop order when a day is
     tight; `dwell_min` is the typical visit length in minutes. Returns the stored POI."""
     with SessionLocal() as db:
+        c = store.get_city(city, db)
+        hours = osm_hours.for_new_place(name, lat, lon, osm_ref, c.label if c else None)
         poi = store.add_poi(city, POICreate(
             name=name, lat=lat, lon=lon, importance=importance,
-            dwell_min=dwell_min, tags=tags or [], notes=notes), db)
+            dwell_min=dwell_min, tags=tags or [], notes=notes, **hours), db)
     return poi.model_dump(mode="json")
+
+
+@mcp.tool()
+def refresh_hours(trip_id: int | None = None, city: str = CITY) -> dict:
+    """Read opening hours from OpenStreetMap again for a saved trip's places (`trip_id`), or
+    for `city`'s whole library. Hours the user typed are never replaced. Returns `changed` (new
+    or different hours, {name, was, now}); `differs` (typed hours OSM disagrees with: tell the
+    user, who can take OSM's in the app); `kept` (OSM has no hours any more, the last ones
+    stay); `skipped` (edited meanwhile, so left alone); `no_hours` and `not_found` (names); `not_checked` (how many are left: call again);
+    and `trips` (upcoming saved trips with a stop the new hours rule out: offer
+    reoptimize_trip). Trips themselves are not changed."""
+    try:
+        with SessionLocal() as db:
+            return main.refresh_hours(main.HoursRefresh(trip_id=trip_id, city=city), db)
+    except Exception as exc:   # OpenStreetMap unreachable, no such trip, …
+        return {"error": str(exc)}
 
 
 @mcp.tool()
