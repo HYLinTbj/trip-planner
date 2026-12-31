@@ -14,7 +14,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
 from app import candidates, geocode, main, mcp_server, models_db, osm_hours, store
-from app.hours import readable_rule, same_rule
+from app.hours import open_intervals, readable_rule, same_rule, typical_intervals
 from app.models import POICreate, ProposedPOI
 from tests.test_companion import _base_trip, _zero_matrix, db  # noqa: F401
 
@@ -100,6 +100,31 @@ def names(entries):
 ])
 def test_only_readable_rules_are_stored(text, rule):
     assert readable_rule(text) == rule
+
+
+@pytest.mark.parametrize("text, rule", [
+    ("Mo-Th, Sa, Su 10:00-17:00; Fr 10:00-20:00", "Mo-Th,Sa,Su 10:00-17:00; Fr 10:00-20:00"),
+    ("Mo , We 10:00-12:00, 14:00-17:00", "Mo,We 10:00-12:00, 14:00-17:00"),
+    ("Mo-Fr 09:00-17:00; PH, Sa, Su off", "Mo-Fr 09:00-17:00; PH,Sa,Su off"),
+    ("Mo-We 10:00-17:00, Th, Fr 10:00-20:00", "Mo-We 10:00-17:00, Th,Fr 10:00-20:00"),
+    ("Jan-Mar, Jun Mo, We 10:00-12:00", "Jan-Mar,Jun Mo,We 10:00-12:00"),
+    ("Mo[1, 3] 10:00-12:00", "Mo[1,3] 10:00-12:00"),
+    ("Mo-Fr, 10:00-17:00", "Mo-Fr 10:00-17:00"),
+    # each part has its own hours, state or note: not a list
+    *((r, r) for r in ("Mo-Fr 10:00-17:00, Sa 10:00-14:00", "Mo off, Tu 10:00-17:00",
+                       "Mo-Fr sunrise-sunset, Sa 10:00-14:00", "24/7, Mo off",
+                       'Mo-Su "by appointment, or call", Sa 10:00-14:00')),
+])
+def test_a_spaced_list_of_days_is_one_list(text, rule):
+    """The parser reads "Mo, We 10:00-17:00" as open all of Monday."""
+    assert readable_rule(text) == rule
+
+
+def test_a_spaced_day_list_from_osm_does_not_open_a_place_at_night(osm):
+    osm.records = [record("Museum", 12, "Mo, We 10:00-17:00")]
+    [hit] = geocode.search("Museum")
+    week = [MONDAY + timedelta(days=i) for i in range(3)]
+    assert open_intervals(hit["hours_rule"], week, 39.7, -104.9) == [((600, 1020),), (), ((600, 1020),)]
 
 
 def test_rules_that_say_the_same_are_not_a_change():
@@ -249,6 +274,35 @@ def test_names_match_in_any_language_and_without_accents(denver, monkeypatch, na
     monkeypatch.setattr(geocode.httpx, "get", get)
     assert names(refresh(denver)["changed"]) == [(name, None, "24/7")]
     assert asked[0]["namedetails"] == 1 and "(" not in asked[0]["q"]
+
+
+def test_the_nearest_of_two_branches_is_the_place(denver, osm):
+    add(denver, "Museum")
+    far, here = record("Museum", 1, "24/7", lat=39.709), record("Museum", 2, NOT_MONDAYS)
+    osm.records = [far, here]
+    assert names(refresh(denver)["changed"]) == [("Museum", None, NOT_MONDAYS)]
+    assert store.load_pois("denver", denver)["museum"].osm_ref == "W2"
+
+
+def test_another_branchs_hours_do_not_stand_in_for_missing_ones(denver, osm):
+    add(denver, "Museum")
+    osm.records = [record("Museum", 1, "24/7", lat=39.709), record("Museum", 2)]
+    out = refresh(denver)
+    assert (out["changed"], out["no_hours"]) == ([], ["Museum"])
+    # but the same place's other record does: its entrance, 50 m away
+    osm.records = [record("Museum", 2), record("Museum", 3, NOT_MONDAYS, lat=39.70045)]
+    assert osm_hours.for_new_place("Museum", 39.7, -104.9, None)["osm_ref"] == "W3"
+
+
+def test_only_the_citys_own_name_is_ignored_in_a_place_name(db, osm):  # noqa: F811
+    label = "Boston, USA (MBTA subway + light rail)"
+    store.add_city("Boston", 42.36, -71.06, "northeast", db)
+    db.get(models_db.City, "boston").label = label
+    db.commit()
+    store.add_poi("boston", POICreate(name="Boston Light", lat=42.36, lon=-71.06), db)
+    osm.records = [record("Boston Light", 5, "24/7", lat=42.36, lon=-71.06)]
+    assert names(main.refresh_hours(main.HoursRefresh(city="boston"), db)["changed"]) == [
+        ("Boston Light", None, "24/7")]
 
 
 def test_a_place_named_like_its_city_matches_nothing(denver, osm):
@@ -451,6 +505,19 @@ def test_seed_places_carry_readable_rules():
         assert readable_rule(p["hours_rule"]) == p["hours_rule"]
         assert p["hours_source"] in ("osm", "manual")
         assert (p["hours_source"] == "osm") == ("hours_checked_at" in p)
+
+
+@pytest.mark.skipif(not SEEDS, reason="the seed places are not in the Docker test image")
+@pytest.mark.parametrize("city, poi_id, late_days, late", [
+    ("denver", "denver-art-museum", {4}, 1200), ("boston", "mfa", {3, 4}, 1320)])
+def test_the_seed_museums_are_shut_at_night_and_on_their_closed_day(city, poi_id, late_days, late):
+    p = json.loads((ROOT / "data" / f"pois.{city}.json").read_text())[poi_id]
+    week = [MONDAY + timedelta(days=i) for i in range(7)]
+    at = (p["lat"], p["lon"])
+    shut = {1} if poi_id == "mfa" else set()
+    assert open_intervals(p["hours_rule"], week, *at) == [
+        () if d in shut else ((600, late if d in late_days else 1020),) for d in range(7)]
+    assert typical_intervals(p["hours_rule"], *at, date(2027, 1, 1)) == ((600, 1020),)
 
 
 @pytest.mark.skipif(not (ROOT / "scripts" / "migrate_json_to_db.py").exists(),

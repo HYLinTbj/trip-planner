@@ -57,6 +57,10 @@ _NEVER_RANGE = rf"{_NEVER}(?:\s*\+|\s*/\s*\d{{1,2}}(?::\d{{2}})?)?"
 _NEVER_CLAUSE = re.compile(rf'{_NEVER_RANGE}(?:\s*(?:open|unknown|off|closed))?(?:\s*"[^"]*")?', re.IGNORECASE)
 # A quoted note, after the text of the same part of the rule.
 _NOTE = re.compile(r'([^;|,"]*)("[^"]*")')
+# A rule cut at its separators, leaving quoted notes whole.
+_PIECES = re.compile(r'("[^"]*"|;|\|\||,)')
+# What makes a piece of a rule more than a list of days: a time, a state or a note.
+_SAYS_WHEN = re.compile(rf'{_CLOCK.pattern}|{_EVENT}|24/7|\b(?:open|off|closed|unknown)\b|"', re.IGNORECASE)
 _MORNING = ("dawn", "sunrise")
 _EVENING = ("sunset", "dusk")
 
@@ -146,7 +150,7 @@ def visit_starts(day: DayIntervals, day_start: int, day_end: int, dwell_min: int
 def readable_rule(text: str | None) -> str | None:
     """`text` (from OSM or typed) as a rule to store, or None when it is blank, too long or
     won't parse. Every rule goes through here before it is stored."""
-    rule = " ".join((text or "").split())           # the parser rejects two spaces in a row
+    rule = _join_day_lists(" ".join((text or "").split()))      # the parser rejects two spaces in a row
     if not rule or len(rule) > MAX_RULE or not rule.isprintable():
         return None
     try:
@@ -154,6 +158,26 @@ def readable_rule(text: str | None) -> str | None:
     except ParserError:
         return None
     return rule
+
+
+def _join_day_lists(rule: str) -> str:
+    """"Mo, We 10:00-17:00" as "Mo,We 10:00-17:00". To the parser, a comma and a space start a
+    new rule, so it reads the first as open all of Monday. Mappers mean a list. A comma after
+    a piece that already has its hours does start a new rule, and stays as it is."""
+    out, piece = "", ""             # piece = since the last separator
+    listing = False                 # the last comma continued a list of days
+    for part in _PIECES.split(rule):
+        if part == "," and piece.strip() and not _SAYS_WHEN.search(piece):
+            out, piece, listing = out.rstrip() + ",", "", True
+        elif part in (",", ";", "||"):
+            out, piece, listing = out + part, "", False
+        else:
+            if listing and part.strip():
+                part, listing = part.lstrip(), False
+                if re.match(_TIME, part, re.IGNORECASE):
+                    out = out[:-1] + " "        # "Mo-Fr, 10:00-17:00": the comma is a slip
+            out, piece = out + part, piece + part
+    return out
 
 
 def same_rule(a: str | None, b: str | None) -> bool:

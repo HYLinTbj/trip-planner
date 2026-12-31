@@ -25,7 +25,7 @@
   "mfa": {
     "name": "Museum of Fine Arts", "lat": 42.3394, "lon": -71.0942,
     "dwell_min": 120, "importance": 0.8,
-    "hours_rule": "We, Sa-Mo 10:00-17:00; Th-Fr 10:00-22:00",
+    "hours_rule": "We,Sa-Mo 10:00-17:00; Th-Fr 10:00-22:00",
     "hours_source": "osm",
     "hours_checked_at": "2026-12-23T00:00:00+00:00",
     "tags": ["museum", "indoor"], "status": "idea"

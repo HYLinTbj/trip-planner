@@ -27,6 +27,7 @@ FIND_MAX = 10                   # searches by name in one refresh; each takes PA
 PAUSE_S = 1.0                   # Nominatim allows one request a second
 RECENT_S = 3600                 # asked this recently: not waiting for another refresh
 SAME_PLACE_M = 2000             # an OSM id further from the place than this isn't it
+SAME_SPOT_M = 100               # OSM's records of one place, such as its building and its entrance
 _FILLER = {"the", "of", "and", "at", "in", "a"}
 
 
@@ -119,22 +120,33 @@ def _compare(out: Refresh, key: Key, p: POI, hit: dict | None, now: datetime) ->
 
 def _find(name: str, lat: float, lon: float, area: str | None) -> dict | None:
     """The place on OSM near these coordinates with the same name. The name has to match,
-    or "Union Station" would take the hours of a café inside it."""
-    name = re.sub(r"\s*\(.*?\)", "", name).strip() or name    # "Kinkaku-ji (Golden Pavilion)"
+    or "Union Station" would take the hours of a café inside it. Of several, the nearest is the
+    place: a further one is another branch, unless it is on the same spot and has the hours."""
+    name = _without_brackets(name) or name      # "Kinkaku-ji (Golden Pavilion)"
     wanted = _words(name, area)
     hits = geocode.search(name, limit=5, near=(lat, lon))
     same = [h for h in hits if h["osm_ref"] and wanted
             and any(_words(n, area) == wanted for n in (h["name"], *h.get("names", ())))]
-    return next((h for h in same if h["hours_rule"]), same[0] if same else None)
+    if not same:
+        return None
+    same.sort(key=lambda h: _meters(lat, lon, h))
+    nearest = same[0]
+    return next((h for h in same if h["hours_rule"]
+                 and _meters(nearest["lat"], nearest["lon"], h) <= SAME_SPOT_M), nearest)
+
+
+def _without_brackets(text: str) -> str:
+    return re.sub(r"\s*\(.*?\)", "", text).strip()
 
 
 def _words(name: str, area: str | None) -> set[str]:
-    """What identifies a place by name: "Denver Union Station" in Denver is "Union Station"."""
+    """What identifies a place by name: "Denver Union Station" in Denver is "Union Station".
+    `area` is the city's label, whose brackets say something else: "Boston, USA (MBTA subway)"."""
     def split(text: str) -> set[str]:
         plain = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
         return set(re.findall(r"\w+", plain.lower()))      # "Café" is "cafe"
 
-    return split(name) - split(area or "") - _FILLER
+    return split(name) - split(_without_brackets(area or "")) - _FILLER
 
 
 def _meters(lat: float, lon: float, hit: dict) -> float:
