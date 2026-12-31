@@ -51,6 +51,20 @@ def test_renaming_a_clicked_place_drops_the_hours_of_what_was_clicked():
     assert add_form(typed, clicked=True) == sent("24/7", "manual", None)
 
 
+@pytest.mark.parametrize("field, value, payload", [
+    ("f-rule", "24/7", sent("24/7", "manual")),
+    ("f-open", "09:00", sent(None, None, opens="09:00"))])
+def test_a_late_map_click_answer_leaves_typed_hours_alone(field, value, payload):
+    got, rule, is_open, hidden = run_js(f"""(() => {{
+        beginAdd(1, 2, "");
+        $("{field}").value = "{value}";
+        setOsm({json.dumps(HIT)}, true);
+        return [hoursPayload(), $("f-rule").value, $("f-advanced").open, $("f-osm").hidden];
+    }})()""")
+    assert got == payload
+    assert (rule, is_open, hidden) == (("24/7", True, True) if field == "f-rule" else ("", False, True))
+
+
 REPORT = {
     "checked": 5, "not_checked": 2,
     "changed": [{"city": "denver", "poi_id": "a", "name": "Museum", "was": None, "now": RULE, "osm_name": "Museum"}],
@@ -95,6 +109,16 @@ def test_use_theirs_sends_the_two_rules_the_user_saw():
     })()""")
     assert asked[0] == ["/hours/use-osm", {"city": "denver", "poi_id": "b", "was": "24/7", "hours_rule": "09:00-16:00"}]
     assert "yours" not in html and "24/7 → 09:00-16:00" in html
+
+
+def test_use_theirs_keeps_the_trips_other_warnings():
+    zoo = {"trip_id": 1, "title": "Spring", "problem": "day 1: Zoo is closed that day."}
+    html = report(REPORT, f"""(async () => {{
+        fetch = async () => ({{ ok: true, json: async () => ({{ trips: [{json.dumps(zoo)}], pois: [] }}) }});
+        await useOsmHours(0);
+        return $('hours-report').innerHTML;
+    }})()""")
+    assert "Museum is closed that day." in html and "Zoo is closed that day." in html
 
 
 def test_errors_are_shown_as_words():

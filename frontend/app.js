@@ -842,15 +842,17 @@ function beginAdd(lat, lon, name) {
 }
 
 // Take the hours and OSM id of the OpenStreetMap place being added, or null to forget them.
-// `clicked` = it is only the nearest thing to a click on the map.
+// `clicked` = it is only the nearest thing to a click on the map. That answer can come after
+// the user typed hours, and typed ones stay.
 function setOsm(hit, clicked = false) {
   const old = draft.osm;
   if (old && old.hours_rule && val("f-rule") === old.hours_rule) $("f-rule").value = "";
-  draft.osm = hit && { name: hit.name, osm_ref: hit.osm_ref || null, hours_rule: hit.hours_rule || null, clicked };
-  const rule = draft.osm && draft.osm.hours_rule;
+  const typed = ["f-rule", "f-open", "f-close"].some((id) => val(id).trim());
+  const rule = hit && !typed ? hit.hours_rule || null : null;
+  draft.osm = hit && { name: hit.name, osm_ref: hit.osm_ref || null, hours_rule: rule, clicked };
   if (rule) $("f-rule").value = rule;
-  $("f-advanced").open = !!rule;
-  $("f-osm").hidden = !hit;
+  $("f-advanced").open = !!val("f-rule");
+  $("f-osm").hidden = !hit || typed;
   $("f-osm").textContent = !hit ? "" : rule
     ? `Hours filled in from OpenStreetMap (${hit.name}). Type your own to replace them.`
     : "OpenStreetMap has no hours for this place. Without any, it is planned as always open.";
@@ -961,7 +963,7 @@ async function useOsmHours(i) {
   const { trips } = await res.json();
   report.differs = report.differs.filter((d) => d !== c);
   report.changed.push(c);
-  report.trips = [...report.trips.filter((t) => !trips.some((u) => u.trip_id === t.trip_id)), ...trips];
+  report.trips.push(...trips);     // only this place's problems: a trip's earlier ones still hold
   if (hoursReport === report) renderHoursReport();
   await loadPois();
   setStatus(`${c.name} now has OpenStreetMap's hours — Re-optimize to use them`, true);
