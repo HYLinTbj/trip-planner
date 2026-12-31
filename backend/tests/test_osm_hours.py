@@ -2,6 +2,7 @@
 refreshing them, and the migration that turned the old hours into rules. Nominatim is faked."""
 
 import importlib.util
+import itertools
 import json
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta, timezone
@@ -110,6 +111,17 @@ def test_only_readable_rules_are_stored(text, rule):
     ("Jan-Mar, Jun Mo, We 10:00-12:00", "Jan-Mar,Jun Mo,We 10:00-12:00"),
     ("Mo[1, 3] 10:00-12:00", "Mo[1,3] 10:00-12:00"),
     ("Mo-Fr, 10:00-17:00", "Mo-Fr 10:00-17:00"),
+    ("Tu-Su 10:00-17:00; Mo[1, 3], Dec 25 off", "Tu-Su 10:00-17:00; Mo[1,3] off; Dec 25 off"),
+    ("Tu-Su 10:00-17:00; week 9, 11, PH off", "Tu-Su 10:00-17:00; week 9,11 off; PH off"),
+    ("Mo-Su 10:00-17:00; Mo, off", "Mo-Su 10:00-17:00; Mo off"),
+    # days the parser can't join
+    ("Tu-Su 10:00-17:00; Dec 25, PH off", "Tu-Su 10:00-17:00; Dec 25 off; PH off"),
+    ("Mo-Su 10:00-17:00; PH, easter off", "Mo-Su 10:00-17:00; PH off; easter off"),
+    ("Tu-Su 10:00-17:00, Dec 25, PH 12:00-13:00, 14:00-15:00",
+     "Tu-Su 10:00-17:00, Dec 25 12:00-13:00, 14:00-15:00, PH 12:00-13:00, 14:00-15:00"),
+    ("Dec 24, Su (sunrise+01:00)-12:00", "Dec 24 (sunrise+01:00)-12:00; Su (sunrise+01:00)-12:00"),
+    ("Apr-Sep Mo-Su 10:00-18:00, Oct-Mar, Tu-Su 10:00-16:00",
+     "Apr-Sep Mo-Su 10:00-18:00, Oct-Mar Tu-Su 10:00-16:00"),
     # each part has its own hours, state or note: not a list
     *((r, r) for r in ("Mo-Fr 10:00-17:00, Sa 10:00-14:00", "Mo off, Tu 10:00-17:00",
                        "Mo-Fr sunrise-sunset, Sa 10:00-14:00", "24/7, Mo off",
@@ -118,6 +130,35 @@ def test_only_readable_rules_are_stored(text, rule):
 def test_a_spaced_list_of_days_is_one_list(text, rule):
     """The parser reads "Mo, We 10:00-17:00" as open all of Monday."""
     assert readable_rule(text) == rule
+
+
+@pytest.mark.parametrize("text", ["Tu-Su 10:00-17:00; Dec 25, PH off", "Tu-Su 10:00-17:00; PH, Dec 25 off"])
+def test_dates_and_holidays_in_one_list_keep_the_rule(text):
+    ordinary_monday, christmas, new_year, tuesday = open_intervals(readable_rule(text), [
+        MONDAY, date(2027, 12, 25), date(2027, 1, 1), date(2027, 3, 2)], 39.7, -104.9)
+    assert (ordinary_monday, christmas, new_year) == ((), (), ())
+    assert tuesday == ((600, 1020),)
+
+
+DAYS = ["Mo", "Tu-Th", "PH", "Mo[1]", "Dec 25", "Mar", "easter", "week 9", "Dec 24-Jan 2"]
+
+
+@pytest.mark.parametrize("hours", ["off", "10:00-12:00, 14:00-15:00"])
+def test_a_list_of_any_days_applies_to_each_of_them(hours):
+    year = [date(2027, 1, 1) + timedelta(days=i) for i in range(365)]
+    base = "09:00-17:00; " if hours == "off" else ""
+
+    def read(rule):
+        return open_intervals(readable_rule(base + rule), year, 39.7, -104.9)
+
+    alone = {d: read(f"{d} {hours}") for d in DAYS}
+    pick = min if hours == "off" else max           # closed on either, or open on either
+    for a, b in itertools.permutations(DAYS, 2):
+        if hours != "off" and a in ("Mar", "Dec 24-Jan 2") and b in ("Mo", "Tu-Th", "Mo[1]"):
+            pick_ = min                             # a season's weekdays
+        else:
+            pick_ = pick
+        assert read(f"{a}, {b} {hours}") == [pick_(x, y) for x, y in zip(alone[a], alone[b])], (a, b)
 
 
 def test_a_spaced_day_list_from_osm_does_not_open_a_place_at_night(osm):

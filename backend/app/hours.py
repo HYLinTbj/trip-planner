@@ -57,10 +57,14 @@ _NEVER_RANGE = rf"{_NEVER}(?:\s*\+|\s*/\s*\d{{1,2}}(?::\d{{2}})?)?"
 _NEVER_CLAUSE = re.compile(rf'{_NEVER_RANGE}(?:\s*(?:open|unknown|off|closed))?(?:\s*"[^"]*")?', re.IGNORECASE)
 # A quoted note, after the text of the same part of the rule.
 _NOTE = re.compile(r'([^;|,"]*)("[^"]*")')
-# A rule cut at its separators, leaving quoted notes whole.
-_PIECES = re.compile(r'("[^"]*"|;|\|\||,)')
+# A rule cut at its separators, leaving quoted notes and "Mo[1,3]" whole.
+_PIECES = re.compile(r'("[^"]*"|;|\|\||,(?![^\[\]"]*\]))')
 # What makes a piece of a rule more than a list of days: a time, a state or a note.
 _SAYS_WHEN = re.compile(rf'{_CLOCK.pattern}|{_EVENT}|24/7|\b(?:open|off|closed|unknown)\b|"', re.IGNORECASE)
+_MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+# Part of the year: "Oct-Mar", "Jun" or "Jun 15-Sep 15", but not one date.
+_SEASON = re.compile(rf"{_MONTH}|{_MONTH}(?: \d+)?\s*-\s*(?:{_MONTH}(?: \d+)?|\d+)", re.IGNORECASE)
+_WEEKDAY = re.compile(rf"(?:{'|'.join(_OSM_DAYS)})\b", re.IGNORECASE)
 _MORNING = ("dawn", "sunrise")
 _EVENING = ("sunset", "dusk")
 
@@ -153,31 +157,67 @@ def readable_rule(text: str | None) -> str | None:
     rule = _join_day_lists(" ".join((text or "").split()))      # the parser rejects two spaces in a row
     if not rule or len(rule) > MAX_RULE or not rule.isprintable():
         return None
-    try:
-        OpeningHours(rule)
-    except ParserError:
-        return None
-    return rule
+    return rule if _parses(rule) else None
 
 
 def _join_day_lists(rule: str) -> str:
     """"Mo, We 10:00-17:00" as "Mo,We 10:00-17:00". To the parser, a comma and a space start a
     new rule, so it reads the first as open all of Monday. Mappers mean a list. A comma after
     a piece that already has its hours does start a new rule, and stays as it is."""
-    out, piece = "", ""             # piece = since the last separator
-    listing = False                 # the last comma continued a list of days
-    for part in _PIECES.split(rule):
-        if part == "," and piece.strip() and not _SAYS_WHEN.search(piece):
-            out, piece, listing = out.rstrip() + ",", "", True
-        elif part in (",", ";", "||"):
-            out, piece, listing = out + part, "", False
+    lists: list[tuple[str, list[str]]] = []     # each: the separator before it, its pieces
+    sep, text = "", ""
+    for part in (*_PIECES.split(rule), None):
+        if part not in (",", ";", "||", None):
+            text += part if part.startswith('"') else re.sub(r",\s+(?=[^\[\]]*\])", ",", part)
+            continue
+        pieces = lists[-1][1] if lists else [""]
+        if sep != "," or not pieces[-1].strip() or not text.strip():
+            lists.append((sep, [text]))
+        elif _SAYS_WHEN.search(pieces[-1]):
+            if re.match(_TIME, text.strip(), re.IGNORECASE):
+                pieces[-1] += sep + text                    # "10:00-12:00, 14:00-17:00"
+            else:
+                lists.append((sep, [text]))
+        elif re.match(r"\d{1,2}\b(?!:)", text.strip()):
+            pieces[-1] = f"{pieces[-1].rstrip()},{text.strip()}"    # "week 9, 11"
+        elif re.match(rf'{_TIME}|(?:open|off|closed|unknown)\b|"', text.strip(), re.IGNORECASE):
+            pieces[-1] = f"{pieces[-1].rstrip()} {text.strip()}"    # "Mo-Fr, 10:00-17:00": a slip
         else:
-            if listing and part.strip():
-                part, listing = part.lstrip(), False
-                if re.match(_TIME, part, re.IGNORECASE):
-                    out = out[:-1] + " "        # "Mo-Fr, 10:00-17:00": the comma is a slip
-            out, piece = out + part, piece + part
-    return out
+            pieces.append(text)
+        sep, text = part, ""
+    return "".join(sep + _one_list(sep, pieces) for sep, pieces in lists)
+
+
+def _one_list(sep: str, pieces: list[str]) -> str:
+    """The pieces of one list of days as rule text. `sep` = what stands before the list."""
+    if len(pieces) == 1:
+        return pieces[0]
+    lead = " " if pieces[0].startswith(" ") else ""
+    days = [p.strip() for p in pieces]
+    joined = ",".join(days)
+    if _parses(joined):
+        return lead + joined
+    # The parser joins weekdays and holidays, or months and dates, but not the two together.
+    when = _SAYS_WHEN.search(days[-1])
+    last, hours = (days[-1][:when.start()], days[-1][when.start():]) if when else (days[-1], "")
+    if last.endswith("("):         # "(sunset-01:00)" starts at its bracket
+        last, hours = last[:-1], "(" + hours
+    days[-1] = last.strip()
+    if not re.match(r"off|closed", hours, re.IGNORECASE):
+        # "Oct-Mar, Tu-Su 10:00-16:00" is Tuesday to Sunday in that season.
+        seasons = next((n for n, d in enumerate(days) if not _SEASON.fullmatch(d)), len(days))
+        if 0 < seasons < len(days) and all(_WEEKDAY.match(d) for d in days[seasons:]):
+            return f"{lead}{','.join(days[:seasons])} {','.join(days[seasons:])} {hours}".rstrip()
+    # "Dec 25, PH off" is each of them: "Dec 25 off; PH off".
+    return lead + (", " if sep == "," else "; ").join(f"{d} {hours}".strip() for d in days)
+
+
+def _parses(rule: str) -> bool:
+    try:
+        OpeningHours(rule)
+    except ParserError:
+        return False
+    return True
 
 
 def same_rule(a: str | None, b: str | None) -> bool:
@@ -225,11 +265,7 @@ def rule_from_weekly_hours(hours: Mapping[str, Hours | dict] | None) -> str | No
     rule = "; ".join(
         f"{'Mo-Su' if len(days) == 7 else ','.join(days)} {span}"
         for span, days in days_by_span.items()) or "off"
-    try:
-        OpeningHours(rule)
-    except ParserError:
-        return None
-    return rule
+    return rule if _parses(rule) else None
 
 
 def _clock(value: str) -> str:
