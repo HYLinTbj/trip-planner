@@ -104,7 +104,21 @@ def test_a_new_date_hides_hours_that_belong_to_the_old_one():
       [before, $("timeline").innerHTML]""")
     assert "10:00–17:00" in out[0] and "Mon Mar 1" in out[0]
     assert "10:00–17:00" not in out[1] and "Tue Mar 2" in out[1]
-    assert "Re-optimize to see the hours for the new date" in out[1]
+    assert "Start date changed: re-optimize to see the hours" in out[1]
+
+
+@pytest.mark.parametrize("new, header", [("2027-03-02", " · Tue Mar 2"), ("", "")])
+def test_changing_a_saved_trips_date_also_hides_its_old_hours(new, header):
+    trip = saved_trip(solved_start_date="2027-03-01")
+    trip["days"][0].update(date="2027-03-01",
+                           stops=[stop("museum", 660, 60, 20, hours=hours([[600, 1020]]))])
+    before, after = in_page(f"""
+      await loadTrip(7); const before = $("timeline").innerHTML;
+      setDate("{new}"); await settle();
+      return [before, $("timeline").innerHTML];""", trip)
+    assert "Mon Mar 1" in before and "10:00–17:00" in before
+    assert "Mar 1" not in after and "10:00–17:00" not in after and header in words(after)
+    assert "Start date changed" in after
 
 
 def test_a_loaded_trip_moved_before_this_visit_shows_its_new_days_hours():

@@ -689,15 +689,15 @@ function renderDay(p, day, di) {
   const rt = p.retiming && p.retiming.days && p.retiming.days[di];   // HYL-73: live solves only
   const from = routed ? esc(day.start.name || "start") : "base";
   const to = routed ? esc(day.end.name || "end") : "base";
-  // Real calendar date next to the ordinal once the trip is dated — from the saved
-  // payload (day.date) or, on an unsaved plan, the header's start-date input.
-  const iso = day.date || addDaysISO(val("trip-date"), di);
+  // Real calendar date next to the ordinal once the trip is dated: the date box holds the
+  // saved trip's date too.
+  const iso = addDaysISO(val("trip-date"), di);
   // The hours on the cards are for the trip's saved dates or, before it is saved, the dates it
   // was solved for. Once the date box says otherwise they are another day's hours.
   const hoursFrom = (p.id ? p.start_date : p.solved_start_date) || null;
   const hoursFor = day.date || addDaysISO(hoursFrom, di);
   const hours = (s) => hoursFor === iso ? hoursRow(s, day, !hoursFrom)
-    : `<div class="hours">Re-optimize to see the hours for the new date</div>`;
+    : `<div class="hours">Start date changed: re-optimize to see the hours</div>`;
   const sub = [
     iso ? fmtDate(iso) : "",
     routed ? `${from} → ${to}` : "",

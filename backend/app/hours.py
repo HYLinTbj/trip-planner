@@ -188,7 +188,7 @@ def _small_print(rule: str, day: DayIntervals, when: date | None, year: date,
                          typical=when is None, close_at_once=True)
     except (ParserError, InvalidCoordinatesError, OverflowError):
         return False, None
-    return day[-1] not in (closed.open or ()), None
+    return day[-1][1] >= DAY and day[-1] not in (closed.open or ()), None
 
 
 def visit_starts(day: DayIntervals, day_start: int, day_end: int, dwell_min: int) -> list[Interval]:
@@ -445,7 +445,10 @@ def _with_sun(rule: str, sun: Sun, overnight: set[str]) -> str:
             return _NEVER
         return f"{start // 60:02d}:{start % 60:02d}+"
 
-    rule = _OPEN_ENDED.sub(clock_start, _TIME_RANGE.sub(clock_range, rule))
+    # A quoted note is for the user to read, so it stays as written.
+    rule = "".join(part if part.startswith('"') else
+                   _OPEN_ENDED.sub(clock_start, _TIME_RANGE.sub(clock_range, part))
+                   for part in re.split(r'("[^"]*")', rule))
     # Next to other hours an empty range adds nothing.
     return re.sub(rf"(?<=[\d+]),\s*{_NEVER_RANGE}|{_NEVER_RANGE}\s*,\s*(?=\d+:)", "", rule)
 

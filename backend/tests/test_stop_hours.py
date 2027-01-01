@@ -41,6 +41,7 @@ def card(rule, when):
     ("Mo-Fr 10:00+; Sa 10:00-17:00", SATURDAY, ([[600, 1020]], False, None)),
     ("Mo 10:00-24:00; Tu-Su 10:00+", MONDAY, ([[600, 1440]], False, None)),
     ("10:00-17:00+", MONDAY, ([[600, 1020]], False, None)),
+    ("10:00+; 20:00-24:00 off", MONDAY, ([[600, 1200]], False, None)),
     ("24/7", MONDAY, ([[0, 1440]], False, None)),
     # A note instead of hours, only on the days it is about.
     ('"by appointment"', MONDAY, (None, False, "by appointment")),
@@ -48,6 +49,7 @@ def card(rule, when):
     ('Mo-Fr 10:00-17:00; Sa "by appointment"', SATURDAY, (None, False, "by appointment")),
     ('Mo-Fr 10:00-17:00; Sa "by appointment"', MONDAY, ([[600, 1020]], False, None)),
     ('20:00-sunset || "ask inside"', MONDAY, (None, False, "ask inside")),
+    ('"by appointment, sunrise-sunset"', MONDAY, (None, False, "by appointment, sunrise-sunset")),
     ('10:00-17:00 "last entry 16:00"', MONDAY, ([[600, 1020]], False, None)),
 ])
 def test_card_hours(rule, when, expected):
