@@ -26,7 +26,7 @@ from collections.abc import Mapping, Sequence
 from datetime import date, datetime, time, timedelta
 from functools import lru_cache
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from opening_hours import InvalidCoordinatesError, OpeningHours, ParserError, State
 from pydantic import BaseModel, ValidationError
@@ -55,6 +55,8 @@ _NEVER = "03:33-03:34"          # stands in for a range the sun leaves empty; _s
 _NEVER_RANGE = rf"{_NEVER}(?:\s*\+|\s*/\s*\d{{1,2}}(?::\d{{2}})?)?"
 # The same with the state and note that belong to it.
 _NEVER_CLAUSE = re.compile(rf'{_NEVER_RANGE}(?:\s*(?:open|unknown|off|closed))?(?:\s*"[^"]*")?', re.IGNORECASE)
+# A start with no end: "10:00+", but not "10:00-17:00+".
+_CLOCK_START = re.compile(r"(?<![\d:-])(?<!-\s)(\d{1,2}):(\d{2})\s*\+(?!\s*\d)")
 # A quoted note, after the text of the same part of the rule.
 _NOTE = re.compile(r'([^;|,"]*)("[^"]*")')
 # A rule cut at its separators, leaving quoted notes and "Mo[1,3]" whole.
@@ -76,6 +78,12 @@ class Hours(BaseModel):
     close: str  # "HH:MM"
 
 
+class _Day(NamedTuple):
+    """One date as the rule has it."""
+    open: DayIntervals
+    note: str | None = None     # what the rule says instead of hours, when `open` is None
+
+
 Sun = dict[str, int]            # one day's dawn, sunrise, sunset and dusk, in minutes
 
 
@@ -87,9 +95,9 @@ def open_intervals(rule: str | None, dates: Sequence[date],
     first = min(dates)
     try:
         by_day = _days(rule, first, (max(dates) - first).days + 1, (lat, lon))
-    except (ParserError, InvalidCoordinatesError):
+    except (ParserError, InvalidCoordinatesError, OverflowError):   # the last: year 1 or 9999
         return [None] * len(dates)
-    return [by_day[(d - first).days] for d in dates]
+    return [by_day[(d - first).days].open for d in dates]
 
 
 @lru_cache(maxsize=1024)          # reads a whole year; a re-optimize asks again
@@ -101,7 +109,7 @@ def typical_intervals(rule: str | None, lat: float, lon: float, start: date) -> 
     kind when their hours start and end at the same clock or sun times, and the answer is
     the kind's middle day by open time. A tie goes to the kind with fewer open minutes."""
     try:
-        days = _days(rule, start, TYPICAL_DAYS, (lat, lon), typical=True)
+        days = [d.open for d in _days(rule, start, TYPICAL_DAYS, (lat, lon), typical=True)]
     except (ParserError, InvalidCoordinatesError):
         return None
     sun_ends = {m[0] for m in _SUN_TIME.finditer(rule)}
@@ -134,12 +142,53 @@ def trip_windows(pois: Sequence["POI"], dates: Sequence[date] | None,
         if rule is None:
             windows[p.id] = [None] * num_days
         elif dates is None:
-            # From January 1, so the answer holds all year and stays cached.
-            year = date(date.today().year, 1, 1)
-            windows[p.id] = [typical_intervals(rule, p.lat, p.lon, year)] * num_days
+            windows[p.id] = [typical_intervals(rule, p.lat, p.lon, _this_year())] * num_days
         else:
             windows[p.id] = open_intervals(rule, dates, p.lat, p.lon)
     return windows
+
+
+def _this_year() -> date:
+    """January 1, so that a typical day holds all year and stays cached."""
+    return date(date.today().year, 1, 1)
+
+
+def hours_card(rule: str | None, day: DayIntervals, when: date | None,
+               lat: float, lon: float) -> dict:
+    """What a stop card says about a place on one trip day. `day` is that day's entry from
+    trip_windows, so the card shows the hours the solver and the checker read. `when` is its
+    date, None for a trip with no dates.
+
+    open: the intervals; [] = closed, None = hours unknown.
+    no_close: the rule doesn't say when the last one ends ("10:00+"), so its end isn't real.
+    note: what the rule says instead of hours ("by appointment")."""
+    no_close, note = False, None
+    if rule and (_CLOCK_START.search(rule) or _OPEN_ENDED.search(rule) or '"' in rule):
+        no_close, note = _small_print(rule, day, when, _this_year(), lat, lon)
+    return {"open": None if day is None else [list(span) for span in day],
+            "no_close": no_close, "note": note}
+
+
+@lru_cache(maxsize=1024)
+def _small_print(rule: str, day: DayIntervals, when: date | None, year: date,
+                 lat: float, lon: float) -> tuple[bool, str | None]:
+    """hours_card's `no_close` and `note`. With no date, those of the year's first day that
+    has the hours in `day`."""
+    first, num_days = (when, 1) if when else (year, TYPICAL_DAYS)
+    try:
+        days = _days(rule, first, num_days, (lat, lon), typical=when is None)
+        n = next((n for n, d in enumerate(days) if d.open == day), None)
+        if n is None:
+            return False, None
+        if not day:
+            return False, days[n].note
+        # Close every open-ended start at once. If that changes the last opening, its end
+        # came from the parser and not from the rule.
+        [closed] = _days(rule, first + timedelta(days=n), 1, (lat, lon),
+                         typical=when is None, close_at_once=True)
+    except (ParserError, InvalidCoordinatesError, OverflowError):
+        return False, None
+    return day[-1] not in (closed.open or ()), None
 
 
 def visit_starts(day: DayIntervals, day_start: int, day_end: int, dwell_min: int) -> list[Interval]:
@@ -278,26 +327,37 @@ def _has_sun(rule: str) -> bool:
 
 
 def _days(rule: str | None, first: date, num_days: int, coords: tuple[float, float],
-          typical: bool = False) -> list[DayIntervals]:
-    """Each day's intervals. `typical` leaves out holidays and the end of the night before."""
+          typical: bool = False, close_at_once: bool = False) -> list[_Day]:
+    """Each day's hours. `typical` leaves out holidays and the end of the night before.
+    `close_at_once` ends an open-ended "10:00+" after two minutes instead of at midnight."""
     rule = (rule or "").strip()
     OpeningHours(rule, coords=coords)       # rejects a bad rule or place
     rule = _notes_as_unknown(rule)
     place = None if typical else coords     # the parser takes holidays from the coordinates
     if not _has_sun(rule):
-        return _split_days(rule, first, num_days, place, not typical)
+        return _split_days(_closed_at_once(rule) if close_at_once else rule, first, num_days, place, not typical)
     overnight = _overnight_ranges(rule, _year_of_sun(first.year, coords))
     days = []
     for d, sun in enumerate(_sun_times(first, num_days, coords)):
         day_rule = _with_sun(rule, sun, overnight)
+        if close_at_once:
+            day_rule = _closed_at_once(day_rule)
         date_ = first + timedelta(days=d)
         [day] = _split_days(day_rule, date_, 1, place, not typical)
-        if day == () and _NEVER in day_rule and "||" in rule:
+        if day.open == () and _NEVER in day_rule and "||" in rule:
             # The sun left this day no hours, so what follows "||" applies. The parser does
             # that for "off", not for a range that is merely empty.
             [day] = _split_days(_NEVER_CLAUSE.sub("off", day_rule), date_, 1, place, not typical)
         days.append(day)
     return days
+
+
+def _closed_at_once(rule: str) -> str:
+    def two_minutes(m: re.Match) -> str:        # one minute is _NEVER
+        end = int(m[1]) * 60 + int(m[2]) + 2
+        return f"{m[1]}:{m[2]}-{end // 60:02d}:{end % 60:02d}"
+
+    return _CLOCK_START.sub(two_minutes, rule)
 
 
 def _notes_as_unknown(rule: str) -> str:
@@ -396,9 +456,10 @@ def _wall_minute(t: datetime, first: date) -> int:
 
 
 def _spans(rule: str, first: date, num_days: int,
-           coords: tuple[float, float] | None) -> tuple[list[Interval], list[Interval]]:
+           coords: tuple[float, float] | None) -> tuple[list[Interval], list[tuple[int, int, str]]]:
     """(open, unknown) spans in wall-clock minutes from `first`'s midnight, from the day
-    before `first` to the day after the last one. Touching open spans are merged.
+    before `first` to the day after the last one. Touching open spans are merged. An unknown
+    span also has its note, "" if none.
 
     Asks the parser for its state at every time the rule names, and at midnight. Its own
     interval iterator loses hours, notes and closed days around "||"."""
@@ -415,12 +476,12 @@ def _spans(rule: str, first: date, num_days: int,
                 runs.append([day * DAY + mark, day * DAY + next_mark, said])
 
     is_open: list[Interval] = []
-    unknown: list[Interval] = []
-    for s, e, (state, _) in runs:
+    unknown: list[tuple[int, int, str]] = []
+    for s, e, (state, note) in runs:
         if state == State.CLOSED or e - s <= 1:       # 1 minute is _NEVER
             continue
         if state == State.UNKNOWN:
-            unknown.append((s, e))
+            unknown.append((s, e, note))
         elif is_open and is_open[-1][1] == s:
             is_open[-1] = (is_open[-1][0], e)
         else:
@@ -429,9 +490,9 @@ def _spans(rule: str, first: date, num_days: int,
 
 
 def _split_days(rule: str, first: date, num_days: int, coords: tuple[float, float] | None,
-                tails: bool) -> list[DayIntervals]:
+                tails: bool) -> list[_Day]:
     spans, unknown = _spans(rule, first, num_days, coords)
-    days: list[DayIntervals] = []
+    days: list[_Day] = []
     for d in range(num_days):
         midnight, next_midnight = d * DAY, (d + 1) * DAY
         day = []
@@ -442,6 +503,9 @@ def _split_days(rule: str, first: date, num_days: int, coords: tuple[float, floa
                 continue
             close = e if e < next_midnight + DAY else next_midnight
             day.append((max(s, midnight) - midnight, close - midnight))
-        no_hours = any(s < next_midnight and e > midnight for s, e in unknown)
-        days.append(None if no_hours and not day else tuple(day))
+        notes = [note for s, e, note in unknown if s < next_midnight and e > midnight]
+        if notes and not day:
+            days.append(_Day(None, "; ".join(dict.fromkeys(filter(None, notes))) or None))
+        else:
+            days.append(_Day(tuple(day)))
     return days

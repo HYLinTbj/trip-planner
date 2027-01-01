@@ -299,6 +299,7 @@ def _refused(call):
 def test_saving_a_stop_on_a_closed_day_is_refused(db):  # noqa: F811
     trip = _base_trip(db)
     _set_hours(db, "bravo", CLOSED_MONDAYS)
+    trip = main.get_trip(trip["id"], db=db)         # its cards show the new hours
     body = _save_body(trip, start_date=MONDAY)
     for call in (lambda: main.create_trip(body, db), lambda: main.update_trip(trip["id"], body, db)):
         assert "BRAVO is closed that day" in _refused(call)

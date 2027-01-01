@@ -34,7 +34,7 @@ from .engine import (DEFAULT_PROFILE, ROUTING_ENGINE, base_url as engine_base_ur
                      table_durations, to_minutes,
                      transit_route_seconds as engine_transit_route_seconds)
 from .geocode import reverse as geocode_reverse, search as geocode_search
-from .hours import DAY, DayIntervals, readable_rule, trip_windows
+from .hours import DAY, DayIntervals, hours_card, readable_rule, trip_windows
 from .llm import LLMNotConfigured, propose_candidates
 from .matrix import cached_matrix_min, get_matrix_min, get_mixed_matrix_min, inflate_travel
 from .models import POI, DayAnchor, DayWindow, Lock, POICreate, SuggestRequest
@@ -714,6 +714,11 @@ def _place_days(req: _SolveRequest, result: dict) -> list[dict]:
 def _shape(req: _SolveRequest, solved: _SolvePass, warnings: list[str]) -> dict:
     """The API response for the returned pass."""
     res = solved.result
+    for d, day in enumerate(solved.days):       # HYL-347: each stop card's opening hours
+        for s in day["stops"]:
+            p = req.by_id[s["poi_id"]]
+            s["hours"] = hours_card(p.hours_rule, req.poi_windows[p.id][d],
+                                    req.dates[d] if req.dates else None, p.lat, p.lon)
     out = {
         "feasible": solved.feasible,
         "reason": res.get("reason"),
@@ -1159,9 +1164,22 @@ def _trip_summary(t, stop_count: int) -> dict:
     }
 
 
-def _trip_out(t, stops) -> dict:
+def _stop_hours(t, stops, db: Session) -> dict[tuple[int, int], dict]:
+    """Each saved stop's opening hours for its card, by (day, seq). Read from the library for
+    the trip's dates as they are now, like the checker on the next save, so a trip moved or
+    refreshed since it was planned doesn't show old hours."""
+    pois = _stops_to_pois(stops, t, db)
+    dates = _trip_dates(t.start_date, t.num_days)
+    windows = trip_windows(pois, dates, t.num_days)
+    return {(s.day_index, s.seq): hours_card(p.hours_rule, windows[p.id][s.day_index],
+                                             dates[s.day_index] if dates else None, p.lat, p.lon)
+            for s, p in zip(stops, pois) if s.day_index < t.num_days}
+
+
+def _trip_out(t, stops, db: Session) -> dict:
     """The complete trip: metadata + per-day dated, ordered stops, with dropped/locks
     read from the raw result snapshot."""
+    hours = _stop_hours(t, stops, db)
     result = t.result or {}
     res_days = result.get("days", [])
     windows = t.day_windows or []        # HYL-69: per-day [start_min, end_min]
@@ -1179,6 +1197,7 @@ def _trip_out(t, stops) -> dict:
                 "arrival_hhmm": min_to_hhmm(s.arrival_min),
                 "departure_hhmm": min_to_hhmm(s.departure_min),
                 "status": s.status,   # HYL-93 day-of progress: planned | done | skipped
+                "hours": hours[s.day_index, s.seq],
             }
             # HYL-74: mode_in has no trip_stops column (per-stop extras ride in the result
             # snapshot, like buffer_in). Merge it back positionally — rows were built from
@@ -1269,7 +1288,7 @@ def create_trip(req: TripCreate, db: Session = Depends(get_session)) -> dict:
         meta, result, anchors, poi_refs = _route_solve_and_meta(req, db)
         trip = store.save_trip(req.city, meta, [lk.model_dump() for lk in req.locks], result, db,
                                anchors=anchors, poi_refs=poi_refs)
-        return _trip_out(trip, store.trip_stops(trip.id, db))
+        return _trip_out(trip, store.trip_stops(trip.id, db), db)
     base_lat, base_lon = req.base_lat, req.base_lon
     if base_lat is None or base_lon is None:
         c = store.get_city(req.city, db)
@@ -1299,7 +1318,7 @@ def create_trip(req: TripCreate, db: Session = Depends(get_session)) -> dict:
                 mode="base", base_lat=base_lat, base_lon=base_lon,
                 travel_buffer_pct=buffers[0], travel_buffer_min=buffers[1], stop_buffer_min=buffers[2])
     trip = store.save_trip(req.city, meta, [lk.model_dump() for lk in req.locks], result, db)
-    return _trip_out(trip, store.trip_stops(trip.id, db))
+    return _trip_out(trip, store.trip_stops(trip.id, db), db)
 
 
 @app.get("/trips")
@@ -1315,7 +1334,7 @@ def get_trip(trip_id: int, db: Session = Depends(get_session)) -> dict:
     t = store.get_trip(trip_id, db)
     if t is None:
         raise HTTPException(status_code=404, detail=f"No trip {trip_id}")
-    return _trip_out(t, store.trip_stops(trip_id, db))
+    return _trip_out(t, store.trip_stops(trip_id, db), db)
 
 
 @app.patch("/trips/{trip_id}")
@@ -1323,7 +1342,7 @@ def patch_trip(trip_id: int, req: TripPatch, db: Session = Depends(get_session))
     t = store.update_trip_meta(trip_id, req.model_dump(exclude_unset=True), db)
     if t is None:
         raise HTTPException(status_code=404, detail=f"No trip {trip_id}")
-    return _trip_out(t, store.trip_stops(trip_id, db))
+    return _trip_out(t, store.trip_stops(trip_id, db), db)
 
 
 class StopStatusPatch(BaseModel):
@@ -1342,7 +1361,7 @@ def patch_stop(trip_id: int, day_index: int, seq: int, req: StopStatusPatch,
     if store.set_stop_status(trip_id, day_index, seq, req.status, db) is None:
         raise HTTPException(status_code=404,
                             detail=f"Trip {trip_id} has no stop day {day_index} seq {seq}")
-    return _trip_out(t, store.trip_stops(trip_id, db))
+    return _trip_out(t, store.trip_stops(trip_id, db), db)
 
 
 @app.put("/trips/{trip_id}")
@@ -1356,7 +1375,7 @@ def update_trip(trip_id: int, req: TripCreate, db: Session = Depends(get_session
         meta, result, anchors, poi_refs = _route_solve_and_meta(req, db, same_trip=True)
         store.update_trip(t, meta, [lk.model_dump() for lk in req.locks], result, db,
                           anchors=anchors, poi_refs=poi_refs)
-        return _trip_out(t, store.trip_stops(trip_id, db))
+        return _trip_out(t, store.trip_stops(trip_id, db), db)
     base_lat = t.base_lat if req.base_lat is None else req.base_lat
     base_lon = t.base_lon if req.base_lon is None else req.base_lon
     win = _day_windows_min(req.day_windows, req.start, req.end, req.days)
@@ -1383,7 +1402,7 @@ def update_trip(trip_id: int, req: TripCreate, db: Session = Depends(get_session
     # Pass empty anchors/pool so a trip switched route -> base drops its stale route rows.
     store.update_trip(t, meta, [lk.model_dump() for lk in req.locks], result, db,
                       anchors=[], poi_refs=[])
-    return _trip_out(t, store.trip_stops(trip_id, db))
+    return _trip_out(t, store.trip_stops(trip_id, db), db)
 
 
 @app.post("/trips/{trip_id}/reoptimize")
@@ -1414,7 +1433,7 @@ def reoptimize_trip(trip_id: int, time_limit: int = 3,
         raise HTTPException(status_code=422,
                             detail=f"Re-solve infeasible — trip unchanged: {result.get('reason')}")
     store.replace_trip_result(t, result, db)
-    return _trip_out(t, store.trip_stops(trip_id, db))
+    return _trip_out(t, store.trip_stops(trip_id, db), db)
 
 
 # --- HYL-98: ICS export — the itinerary in the traveler's calendar -----------
@@ -1700,7 +1719,7 @@ def replan_day(trip_id: int, req: ReplanDayRequest,
     day_rows = ([row(d, "done") for d in done_dicts]
                 + [row(s, "planned") for s in solved_day["stops"]])
     store.apply_day_replan(t, req.day_index, new_result, new_locks, day_rows, db)
-    out = _trip_out(t, store.trip_stops(trip_id, db))
+    out = _trip_out(t, store.trip_stops(trip_id, db), db)
     out["replanned"] = {"day_index": req.day_index, "now": req.now,
                         "from": {"lat": cur[0], "lon": cur[1], "source": source}}
     return out

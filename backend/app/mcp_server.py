@@ -367,7 +367,7 @@ def get_trip(trip_id: int) -> dict:
         t = store.get_trip(trip_id, db)
         if t is None:
             return {"error": f"No trip {trip_id}"}
-        return main._trip_out(t, store.trip_stops(trip_id, db))
+        return main._trip_out(t, store.trip_stops(trip_id, db), db)
 
 
 if __name__ == "__main__":

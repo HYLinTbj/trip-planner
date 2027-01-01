@@ -309,6 +309,19 @@ details.sec[open] > summary { margin-bottom: 10px; }
 .stop-head { display: flex; flex-wrap: wrap; align-items: center; row-gap: 3px; }
 .stop-head b { overflow-wrap: anywhere; min-width: 0; }
 .stay { margin-left: auto; padding-left: 10px; font-size: 13px; color: var(--ink-2); }
+/* Opening hours (HYL-347): the bar is the traveler's day, tinted while the place is open. */
+.hours { margin-top: 7px; font-size: 13px; color: var(--ink-2); overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums; }
+.hbar { position: relative; height: 10px; margin-bottom: 4px; overflow: hidden;
+  background: var(--surface-2); border-radius: var(--r-pill); }
+.hbar span { position: absolute; top: 0; bottom: 0; }
+.hb-open { background: color-mix(in srgb, var(--pine) 35%, var(--surface)); }
+.hb-fade { background: linear-gradient(90deg, color-mix(in srgb, var(--pine) 35%, var(--surface)), transparent); }
+.hb-visit { background: var(--day); min-width: 4px; border-radius: 3px; }
+.date-banner { margin: 0 0 16px; padding: 10px 14px; font-size: 14px; background: var(--amber-tint);
+  border: 1px solid var(--amber); border-radius: var(--r); }
+.date-banner[hidden] { display: none; }
+.date-banner label { font-weight: 600; text-decoration: underline; cursor: pointer; }
 .stop-ctl { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 9px; }
 .stop-ctl select, .stop-ctl button, .off-row button { min-height: 40px; font-size: 14px; padding: 8px 12px; }
 .stop-ctl button { background: var(--surface); color: var(--ink); border-color: var(--line-strong); }
