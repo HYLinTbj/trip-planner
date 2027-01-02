@@ -375,6 +375,7 @@ function updatePending(note = "") {
     $(id).textContent = n > 0 ? `Re-optimize (${n})` : "Re-optimize";
   });
   $("pending-bar").classList.toggle("pending", n > 0);
+  $("date-banner").hidden = !lastPlan || !!val("trip-date");   // hours by date need a date
   // Once nothing is pending, the message it replaced comes back. Any other message stays.
   const showsPending = !!pendingStatus && shownStatus === pendingStatus.shown;
   if (n > 0) {
@@ -611,7 +612,47 @@ function gapRows(g, verb) {
     (g.slack > 0 ? spineRow("slack", "", "", `${fmtMins(g.slack)} slack`, g.slack) : "");
 }
 
-function stopCard(s, si, di, days) {
+// ===== Opening hours on the stop card (HYL-347) ============================================
+// `s.hours` comes from the server (hours.hours_card) and is what the checker read: open =
+// [[from, to], …] in minutes, [] = closed, null = unknown. no_close = the last opening has no
+// closing time. Times past midnight go over 1440.
+const clock = (m) => m === 1440 ? "24:00" : `${pad2(Math.floor(m / 60) % 24)}:${pad2(m % 60)}`;
+
+function openText(h, usual) {
+  const last = h.open.length - 1;
+  const parts = h.open.map(([from, to], i) =>
+    h.no_close && i === last ? `opens ${clock(from)}, closing time not given`
+      : to - from >= 1440 ? "open 24 hours" : `${clock(from)}–${clock(to)}`);
+  const text = (usual ? "usually " : "") + parts.join(", ");
+  return text[0].toUpperCase() + text.slice(1);
+}
+
+// The day's hours on a bar that runs from the start to the end of the traveler's day, so all
+// cards of a day share one scale. `usual` = the trip has no dates.
+function hoursRow(s, day, usual) {
+  const h = s.hours;
+  if (!h) return "";
+  const row = (body) => `<div class="hours">${body}</div>`;
+  if (!h.open) return row(`Hours unknown${h.note ? ` (${esc(h.note)})` : ""}, planned as always open`);
+  const settled = s.status === "done" || s.status === "skipped";
+  if (!h.open.length) return row(settled ? "Closed this day" : `<span class="warn">⚠ Closed this day</span>`);
+
+  const text = openText(h, usual);
+  const fits = h.open.some(([from, to]) => from <= s.arrival && s.departure <= to);
+  const visits = day.stops.flatMap((x) => [x.arrival, x.departure]);
+  const start = Math.min(...visits, hhmmToMin(day.day_start) ?? Infinity);
+  const end = Math.max(...visits, hhmmToMin(day.day_end) ?? 0);
+  const at = (m) => 100 * (Math.min(end, Math.max(start, m)) - start) / (end - start || 1);
+  const seg = (cls, from, to) =>
+    `<span class="${cls}" style="left:${at(from).toFixed(1)}%;width:${(at(to) - at(from)).toFixed(1)}%"></span>`;
+  const spans = h.open.map(([from, to], i) =>
+    seg(h.no_close && i === h.open.length - 1 ? "hb-open hb-fade" : "hb-open", from, to)).join("");
+  return row(`<div class="hbar" role="img" aria-label="${text}. Visit ${clock(s.arrival)}–${clock(s.departure)}.">` +
+    `${spans}${seg("hb-visit", s.arrival, s.departure)}</div>` +
+    text + (fits || settled ? "" : ` <span class="warn">⚠ the visit is outside these hours</span>`));
+}
+
+function stopCard(s, si, di, days, hours) {
   const lk = locks[s.poi_id];
   const pinned = lk && lk.type === "pin";
   const lockedHere = lk && lk.type === "day" && lk.day === di;
@@ -632,7 +673,7 @@ function stopCard(s, si, di, days) {
   const data = `data-id="${esc(s.poi_id)}" data-day="${di}"`;
   const name = esc(s.name);
   return `<div class="${cls}">` +
-    `<div class="stop-head"><b>${name}</b>${badge}<span class="stay">${fmtMins(s.dwell)} here</span></div>` +
+    `<div class="stop-head"><b>${name}</b>${badge}<span class="stay">${fmtMins(s.dwell)} here</span></div>${hours}` +
     `<div class="stop-ctl">` +
     `<select data-act="move" ${data} title="move to another day" aria-label="Day for ${name}">${dayOptions(days, sel)}</select>` +
     `<button type="button" data-act="lock" ${data} title="lock to this day" aria-label="Lock ${name} to this day" aria-pressed="${!!lockedHere}">${lockedHere ? "🔒 Locked" : "🔓 Lock"}</button>` +
@@ -648,9 +689,15 @@ function renderDay(p, day, di) {
   const rt = p.retiming && p.retiming.days && p.retiming.days[di];   // HYL-73: live solves only
   const from = routed ? esc(day.start.name || "start") : "base";
   const to = routed ? esc(day.end.name || "end") : "base";
-  // Real calendar date next to the ordinal once the trip is dated — from the saved
-  // payload (day.date) or, on an unsaved plan, the header's start-date input.
-  const iso = day.date || addDaysISO(val("trip-date"), di);
+  // Real calendar date next to the ordinal once the trip is dated: the date box holds the
+  // saved trip's date too.
+  const iso = addDaysISO(val("trip-date"), di);
+  // The hours on the cards are for the trip's saved dates or, before it is saved, the dates it
+  // was solved for. Once the date box says otherwise they are another day's hours.
+  const hoursFrom = (p.id ? p.start_date : p.solved_start_date) || null;
+  const hoursFor = day.date || addDaysISO(hoursFrom, di);
+  const hours = (s) => hoursFor === iso ? hoursRow(s, day, !hoursFrom)
+    : `<div class="hours">Start date changed: re-optimize to see the hours</div>`;
   const sub = [
     iso ? fmtDate(iso) : "",
     routed ? `${from} → ${to}` : "",
@@ -670,7 +717,7 @@ function renderDay(p, day, di) {
     const time = `<span class="t">${s.arrival_hhmm}</span>` +
       `<span class="until">– ${s.departure_hhmm}</span>${retimeTag(rt && rt.stops && rt.stops[si])}`;
     h += gapRows(gaps.legs[si], verb(s.mode_in)) +
-      spineRow("stop", time, `<span class="sp-num">${si + 1}</span>`, stopCard(s, si, di, p.days.length));
+      spineRow("stop", time, `<span class="sp-num">${si + 1}</span>`, stopCard(s, si, di, p.days.length, hours(s)));
   });
   // HYL-73: the honest return time (real transit at the planned hours), when it drifts.
   const drift = rt && rt.return_delta_min >= 1;
@@ -1644,6 +1691,7 @@ $("trip-saveas").addEventListener("click", () => saveCurrent(true));
 $("trip-new").addEventListener("click", () => freshPlan());     // fresh plan == new draft
 $("trip-status").addEventListener("change", () => patchTrip({ status: $("trip-status").value }));
 $("trip-date").addEventListener("change", () => {
+  if (lastPlan) renderTimeline(lastPlan);   // the day headers and hours follow the date
   updatePending();          // the plan on screen is for the old dates
   patchTrip({ start_date: $("trip-date").value || null });
 });
